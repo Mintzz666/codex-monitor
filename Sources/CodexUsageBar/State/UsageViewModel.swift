@@ -6,13 +6,6 @@ import Foundation
 import ServiceManagement
 import WidgetKit
 
-struct UsageHistoryPoint: Codable, Equatable, Identifiable, Sendable {
-  let date: Date
-  let usedPercent: Double
-
-  var id: Date { date }
-}
-
 @MainActor
 final class UsageViewModel: ObservableObject {
   @Published private(set) var snapshot: UsageSnapshot?
@@ -20,11 +13,11 @@ final class UsageViewModel: ObservableObject {
   @Published private(set) var errorMessage: String?
   @Published private(set) var lastUpdated: Date?
   @Published private(set) var launchAtLoginEnabled = false
+  @Published private(set) var launchAtLoginRequiresApproval = false
   @Published private(set) var launchAtLoginErrorDetails: String?
   @Published private(set) var selectedSubscription: UsageSubscription
   @Published private(set) var displayLanguage: AppLanguage
   @Published private(set) var isLanguageSwitching = false
-  @Published private(set) var usageHistory: [UsageHistoryPoint]
   @Published private(set) var resetRadar: ResetRadarSnapshot?
   @Published private(set) var resetRadarError: String?
   @Published private(set) var geminiQuota: GeminiQuotaSnapshot?
@@ -46,7 +39,7 @@ final class UsageViewModel: ObservableObject {
   private var geminiTargetPID: pid_t?
   private var isGeminiQuotaRefreshing = false
   private var consecutiveRefreshFailures = 0
-  private var observedAccountFingerprint = CredentialIdentity.currentFingerprint()
+  private var observedAccountFingerprint: String?
   private static let resetRadarStorageKey = "codex-reset-radar-v1"
   private static let antigravityAppID = "com.google.antigravity"
   private static let geminiAppID = "com.google.GeminiMacOS"
@@ -65,7 +58,6 @@ final class UsageViewModel: ObservableObject {
     self.sharedWidgetPreferencesStore = sharedWidgetPreferencesStore
     self.localUsageServer = localUsageServer
     self.languageDefaults = languageDefaults
-    usageHistory = Self.loadUsageHistory(from: languageDefaults)
     let initialLanguage =
       displayLanguage
       ?? AppLanguage.resolve(
@@ -76,10 +68,6 @@ final class UsageViewModel: ObservableObject {
     selectedSubscription = UsageSubscription.resolve(
       sharedWidgetPreferencesStore.load()?.subscriptionID
     )
-    restoreCachedSnapshot()
-    if let data = languageDefaults.data(forKey: Self.resetRadarStorageKey) {
-      resetRadar = try? JSONDecoder().decode(ResetRadarSnapshot.self, from: data)
-    }
   }
 
   deinit {
@@ -130,7 +118,14 @@ final class UsageViewModel: ObservableObject {
   }
 
   func lastUpdatedDisplayText(for language: AppLanguage) -> String {
-    language.lastUpdatedDisplayText(lastUpdated)
+    let updated = language.lastUpdatedDisplayText(lastUpdated)
+    guard isShowingCachedQuota else { return updated }
+    return language == .simplifiedChinese ? "缓存 · \(updated)" : "Cached · \(updated)"
+  }
+
+  var isShowingCachedQuota: Bool {
+    guard let lastUpdated else { return false }
+    return errorMessage != nil || SharedUsageSnapshot.isStale(updatedAt: lastUpdated)
   }
 
   func errorDisplayText(for language: AppLanguage) -> String? {
@@ -168,10 +163,16 @@ final class UsageViewModel: ObservableObject {
       return
     }
     activated = true
-    localUsageServer.start()
+    observedAccountFingerprint = CredentialIdentity.currentFingerprint()
+    restoreCachedSnapshot()
+    if let data = languageDefaults.data(forKey: Self.resetRadarStorageKey) {
+      resetRadar = try? JSONDecoder().decode(ResetRadarSnapshot.self, from: data)
+    }
+    localUsageServer.updateLanguage(displayLanguage.rawValue)
     if let snapshot, let lastUpdated {
       publishWidgetSnapshot(snapshot, updatedAt: lastUpdated)
     }
+    localUsageServer.start()
     ensureLaunchAtLoginEnabled()
     await refresh()
     startRefreshLoop()
@@ -179,11 +180,10 @@ final class UsageViewModel: ObservableObject {
 
   func refreshIfStale(maxAge: TimeInterval = 60) async {
     let accountChanged = invalidateForAccountChangeIfNeeded()
-    if !accountChanged, let lastUpdated,
-      Date().timeIntervalSince(lastUpdated) < maxAge
+    if !accountChanged, maxAge > 0, let lastUpdated,
+      (0..<maxAge).contains(Date().timeIntervalSince(lastUpdated))
     {
-      scheduleGeminiQuotaRefresh()
-      await refreshResetRadarIfStale()
+      scheduleSupplementaryRefreshes()
       return
     }
     await refresh()
@@ -191,24 +191,22 @@ final class UsageViewModel: ObservableObject {
 
   func refresh(forceRadar: Bool = false) async {
     _ = invalidateForAccountChangeIfNeeded()
-    scheduleGeminiQuotaRefresh(force: forceRadar)
+    scheduleSupplementaryRefreshes(force: forceRadar)
     guard !isRefreshing else {
       return
     }
 
     isRefreshing = true
-    async let radarRefresh: Void = refreshResetRadarIfStale(force: forceRadar)
     defer {
       isRefreshing = false
       applyPendingDisplayLanguageIfNeeded()
     }
 
     do {
+      let startingFingerprint = observedAccountFingerprint
       let fetchedSnapshot = try await client.fetchUsage()
       let fetchedFingerprint = CredentialIdentity.currentFingerprint()
-      if let snapshotFingerprint = fetchedSnapshot.accountFingerprint,
-        snapshotFingerprint != fetchedFingerprint
-      {
+      if (fetchedSnapshot.accountFingerprint ?? startingFingerprint) != fetchedFingerprint {
         throw CredentialIdentityError.accountChanged
       }
       observedAccountFingerprint = fetchedFingerprint
@@ -217,10 +215,6 @@ final class UsageViewModel: ObservableObject {
       lastUpdated = updatedAt
       errorMessage = nil
       consecutiveRefreshFailures = 0
-      recordUsageHistory(
-        usedPercent: fetchedSnapshot.usedPercent,
-        at: updatedAt
-      )
       if let pendingLanguage = takePendingDisplayLanguage() {
         updateDisplayLanguageState(pendingLanguage)
       }
@@ -233,12 +227,14 @@ final class UsageViewModel: ObservableObject {
           ?? error.localizedDescription
       }
     }
-    await radarRefresh
   }
 
-  private func scheduleGeminiQuotaRefresh(force: Bool = false) {
+  private func scheduleSupplementaryRefreshes(force: Bool = false) {
     Task { [weak self] in
       await self?.refreshGeminiQuotaIfStale(force: force)
+    }
+    Task { [weak self] in
+      await self?.refreshResetRadarIfStale(force: force)
     }
   }
 
@@ -373,7 +369,7 @@ final class UsageViewModel: ObservableObject {
         lifetimeTokens: cached.lifetimeTokens,
         peakDailyTokens: nil,
         currentStreakDays: nil,
-        dailyBuckets: (cached.dailyTokenUsage ?? []).map {
+        dailyBuckets: cached.dailyTokenUsage?.map {
           DailyTokenUsage(startDate: $0.startDate, tokens: $0.tokens)
         }
       ),
@@ -455,6 +451,11 @@ final class UsageViewModel: ObservableObject {
       )
     )
     lastUpdated = previewDate
+    resetRadar = ResetRadarSnapshot(
+      events: [],
+      forecast: GlobalResetForecast(
+        updatedAt: previewDate, percent24h: 18, percent48h: 31, confidence: "low"),
+      historyUpdatedAt: previewDate, fetchedAt: previewDate)
     geminiQuota = GeminiQuotaSnapshot(
       weekly: GeminiQuotaWindow(
         remainingPercent: 62, resetsAt: previewDate.addingTimeInterval(5 * 86_400)),
@@ -462,17 +463,6 @@ final class UsageViewModel: ObservableObject {
         remainingPercent: 91, resetsAt: previewDate.addingTimeInterval(102 * 60)),
       fetchedAt: previewDate
     )
-    if let lastUpdated {
-      usageHistory = [12, 19, 27, 31, 43, 52, 64].enumerated().map {
-        index, percent in
-        UsageHistoryPoint(
-          date: lastUpdated.addingTimeInterval(
-            Double(index - 6) * 24 * 60 * 60
-          ),
-          usedPercent: Double(percent)
-        )
-      }
-    }
     errorMessage = nil
     isRefreshing = false
   }
@@ -501,48 +491,16 @@ final class UsageViewModel: ObservableObject {
     }
   }
 
-  private func recordUsageHistory(
-    usedPercent: Double,
-    at date: Date
-  ) {
-    let cutoff = date.addingTimeInterval(-7 * 24 * 60 * 60)
-    usageHistory.removeAll { $0.date < cutoff }
-    usageHistory.append(
-      UsageHistoryPoint(
-        date: date,
-        usedPercent: min(100, max(0, usedPercent))
-      )
-    )
-
-    if usageHistory.count > 10_080 {
-      usageHistory.removeFirst(usageHistory.count - 10_080)
-    }
-    if let encoded = try? JSONEncoder().encode(usageHistory) {
-      languageDefaults.set(encoded, forKey: Self.usageHistoryStorageKey)
-    }
-  }
-
-  private static func loadUsageHistory(
-    from defaults: UserDefaults
-  ) -> [UsageHistoryPoint] {
-    guard
-      let data = defaults.data(forKey: usageHistoryStorageKey),
-      let values = try? JSONDecoder().decode(
-        [UsageHistoryPoint].self,
-        from: data
-      )
-    else {
-      return []
-    }
-    let cutoff = Date().addingTimeInterval(-7 * 24 * 60 * 60)
-    return values.filter { $0.date >= cutoff }.sorted { $0.date < $1.date }
-  }
-
-  private static let usageHistoryStorageKey = "codex-usage-history-v1"
   private static let launchAtLoginConfiguredKey = "launch-at-login-configured-v1"
 
   func refreshLaunchAtLoginStatus() {
-    launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+    let status = SMAppService.mainApp.status
+    launchAtLoginRequiresApproval = status == .requiresApproval
+    launchAtLoginEnabled = status == .enabled || status == .requiresApproval
+  }
+
+  func openLoginSettings() {
+    SMAppService.openSystemSettingsLoginItems()
   }
 
   private func ensureLaunchAtLoginEnabled() {
@@ -645,10 +603,9 @@ final class UsageViewModel: ObservableObject {
           resetsAt: $0.resetsAt
         )
       },
-      dailyTokenUsage: recentDailyTokenUsage(
-        from: snapshot.tokenUsage?.dailyBuckets ?? [],
-        relativeTo: updatedAt
-      ),
+      dailyTokenUsage: snapshot.tokenUsage?.reportedDailyBuckets.map {
+        recentDailyTokenUsage(from: $0, relativeTo: updatedAt)
+      },
       lifetimeTokens: snapshot.tokenUsage?.lifetimeTokens,
       accountFingerprint: hasTrustedQuotaMetadata
         ? snapshot.accountFingerprint : nil,

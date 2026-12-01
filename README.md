@@ -29,13 +29,12 @@ one place. No separate Badge installation is required.
 <p align="center"><img src="docs/images/usage-popover-en.png" width="344" alt="Codex Monitor English menu preview with example usage values" /></p>
 <p align="center"><sub>Preview with example usage values. The app supports English and Simplified Chinese.</sub></p>
 
-## Gemini quota in 1.6.1
+## Changes in 1.6.3
 
-- Three compact quota bars for Codex weekly, Gemini weekly and Gemini 5-hour usage.
-- An in-sidebar badge with two Gemini rings, reset times on hover and the Codex percentage below.
-- Monitor checks running Antigravity and Gemini for Mac clients. When neither returns quota, it tries the signed-in CLI bundled with Gemini for Mac, including when both apps are closed.
+- Codex, Gemini and the community reset forecast refresh independently. The menu labels cached quota and links to the latest release.
+- The widget clears its fallback cache when Monitor reports that the account snapshot is empty. Its chart shows when daily token statistics are unavailable.
 
-See the [1.6.1 release notes](docs/release-notes/v1.6.1.md) for requirements.
+See the [1.6.3 release notes](docs/release-notes/v1.6.3.md) for details.
 
 ## Sidebar colors that stay with your projects
 
@@ -87,9 +86,9 @@ snapshot. The full fork source is retained in
 [ThirdParty/codex-usage-badge](ThirdParty/codex-usage-badge); it is not copied
 into the installed application.
 
-Reset markers describe community-recorded global events, not confirmation that
-your account received a reset. Forecasts show the source’s raw **24h / 48h**
-probabilities and confidence. Stale or failed forecasts hide their percentages.
+The reset card shows the community source’s **24h / 48h** probabilities and
+confidence for a global event. The percentages disappear when the forecast
+expires or the source check fails.
 
 ## Build from source
 

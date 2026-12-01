@@ -37,7 +37,6 @@ final class StatusBarController: NSObject {
     let controller = NSHostingController(rootView: scrollableContent)
     controller.sizingOptions = []
     popover.contentViewController = controller
-    resizePopoverToFitContent()
     popover.behavior = .transient
     popover.animates = true
   }
@@ -80,29 +79,13 @@ final class StatusBarController: NSObject {
   }
 
   private func observeUsage() {
-    Publishers.CombineLatest4(
-      viewModel.$snapshot,
-      viewModel.$isRefreshing,
-      viewModel.$displayLanguage,
-      viewModel.$errorMessage
-    )
-    .receive(on: RunLoop.main)
-    .sink { [weak self] _, _, _, _ in
-      self?.updateStatusButton()
-      if self?.popover.isShown == true {
-        self?.resizePopoverToFitContent()
-      }
-    }
-    .store(in: &cancellables)
-
-    Publishers.CombineLatest3(
-      viewModel.$resetRadar, viewModel.$resetRadarError, viewModel.$geminiQuota
-    )
-      .receive(on: RunLoop.main)
-      .sink { [weak self] _, _, _ in
-        if self?.popover.isShown == true {
-          self?.resizePopoverToFitContent()
-        }
+    viewModel.objectWillChange
+      .merge(with: badgeIntegrationModel.objectWillChange)
+      .debounce(for: .milliseconds(30), scheduler: RunLoop.main)
+      .sink { [weak self] in
+        guard let self else { return }
+        self.updateStatusButton()
+        if self.popover.isShown { self.resizePopoverToFitContent() }
       }
       .store(in: &cancellables)
   }
@@ -111,15 +94,16 @@ final class StatusBarController: NSObject {
     guard let button = statusItem.button else { return }
     button.title = " \(viewModel.menuBarText)"
     let language = viewModel.displayLanguage
-    let status =
-      viewModel.errorDisplayText(for: language)
-      ?? viewModel.lastUpdatedDisplayText(for: language)
+    let status = [
+      viewModel.errorDisplayText(for: language), viewModel.lastUpdatedDisplayText(for: language),
+    ]
+    .compactMap { $0 }.joined(separator: "\n")
     button.toolTip = "\(language.text(.menuBarAccessibility)) · \(viewModel.menuBarText)\n\(status)"
-    button.appearsDisabled = viewModel.errorMessage != nil
+    button.appearsDisabled = viewModel.errorMessage != nil || viewModel.isShowingCachedQuota
     button.setAccessibilityLabel(
       viewModel.displayLanguage.text(.menuBarAccessibility)
     )
-    button.setAccessibilityValue(viewModel.menuBarText)
+    button.setAccessibilityValue("\(viewModel.menuBarText) · \(status)")
   }
 
   @objc private func togglePopover() {
@@ -127,10 +111,10 @@ final class StatusBarController: NSObject {
     if popover.isShown {
       popover.performClose(nil)
     } else {
-      configurePopover()
       viewModel.refreshLaunchAtLoginStatus()
       badgeIntegrationModel.refresh()
       Task { await viewModel.refreshIfStale() }
+      resizePopoverToFitContent()
       popover.show(
         relativeTo: button.bounds,
         of: button,

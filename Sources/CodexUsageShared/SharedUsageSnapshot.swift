@@ -92,7 +92,14 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
     relativeTo date: Date = Date(),
     maxAge: TimeInterval = 15 * 60
   ) -> Bool {
-    date.timeIntervalSince(updatedAt) > maxAge
+    Self.isStale(updatedAt: updatedAt, relativeTo: date, maxAge: maxAge)
+  }
+
+  public static func isStale(
+    updatedAt: Date, relativeTo date: Date = Date(), maxAge: TimeInterval = 15 * 60
+  ) -> Bool {
+    let age = date.timeIntervalSince(updatedAt)
+    return age < -5 || age > maxAge
   }
 
   public func withoutQuotaMetadata() -> SharedUsageSnapshot {

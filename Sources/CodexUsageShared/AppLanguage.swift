@@ -164,11 +164,14 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
       : "\(days)d \(hours)h remaining"
   }
 
-  public func lastUpdatedDisplayText(_ date: Date?) -> String {
+  public func lastUpdatedDisplayText(_ date: Date?, relativeTo now: Date = Date()) -> String {
     guard let date else {
       return text(.notRefreshed)
     }
-    return format(date, dateFormat: "HH:mm:ss")
+    if Calendar.current.isDate(date, inSameDayAs: now) {
+      return format(date, dateFormat: "HH:mm:ss")
+    }
+    return format(date, dateFormat: self == .simplifiedChinese ? "M月d日 HH:mm" : "MMM d, HH:mm")
   }
 
   public func menuDateText(_ date: Date) -> String {
@@ -215,6 +218,8 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     let exactTranslations = [
       "读取 Codex 限额超时": "Timed out while reading the Codex limit",
       "Codex 当前未登录 ChatGPT": "Codex is not signed in to ChatGPT",
+      "Codex 账号在读取期间发生变化，额度数据已丢弃并可重试":
+        "The Codex account changed during refresh. Refresh again to read the current account.",
       "Codex app-server 返回了无法解析的数据":
         "Codex app-server returned data that could not be parsed",
       "Codex 没有返回限额数据": "Codex did not return limit data",

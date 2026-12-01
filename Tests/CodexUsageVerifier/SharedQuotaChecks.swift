@@ -10,7 +10,8 @@ enum SharedQuotaChecks {
     try checkLegacySnapshotDecoding()
     try await checkQuotaMetadataAndSanitization()
     try await checkAccountMismatchIsRejected()
-    try await checkAccountChangeRetriesWithFreshIdentity()
+    try await checkAccountChangeRetriesWithFreshIdentity(initialAccount: "first-account")
+    try await checkAccountChangeRetriesWithFreshIdentity(initialAccount: nil)
     try await checkUnverifiableQuotaIsDisplayOnly()
   }
 
@@ -218,7 +219,9 @@ enum SharedQuotaChecks {
     }
   }
 
-  private static func checkAccountChangeRetriesWithFreshIdentity() async throws {
+  private static func checkAccountChangeRetriesWithFreshIdentity(initialAccount: String?)
+    async throws
+  {
     let root = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let home = root.appendingPathComponent("codex-home", isDirectory: true)
@@ -227,7 +230,7 @@ enum SharedQuotaChecks {
       withIntermediateDirectories: true
     )
     let authURL = home.appendingPathComponent("auth.json")
-    try writeAuth(accountID: "first-account", to: authURL)
+    if let initialAccount { try writeAuth(accountID: initialAccount, to: authURL) }
     let previousHome = try setCodexHome(home.path)
     defer { restoreCodexHome(previousHome) }
 
@@ -251,7 +254,7 @@ enum SharedQuotaChecks {
     try check(
       readInteger(at: counter) == 2
         && snapshot.accountFingerprint == expectedFingerprint,
-      "读取期间切账号会丢弃旧响应，并用新身份重新尝试"
+      initialAccount == nil ? "读取期间首次登录时用新身份重新查询" : "读取期间切账号会丢弃旧响应，并用新身份重新尝试"
     )
   }
 

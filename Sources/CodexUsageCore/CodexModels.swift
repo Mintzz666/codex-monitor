@@ -71,74 +71,46 @@ struct CodexRateLimitWindow: Decodable, Sendable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    usedPercent = try container.decodeFlexibleDouble(forKey: .usedPercent)
+    usedPercent = container.decodeFlexibleDouble(forKey: .usedPercent)
 
-    if let minutes = try container.decodeFlexibleInt(
+    if let minutes = container.decodeFlexibleInt(
       forKey: .windowDurationMins
-    ) {
+    ), minutes > 0 {
       windowDurationMins = minutes
-    } else if let seconds = try container.decodeFlexibleInt(
+    } else if let seconds = container.decodeFlexibleInt(
       forKey: .windowDurationSeconds
-    ) {
-      windowDurationMins = max(1, (seconds + 59) / 60)
+    ), seconds > 0 {
+      windowDurationMins = 1 + (seconds - 1) / 60
     } else {
       windowDurationMins = nil
     }
 
-    resetsAt = try container.decodeFlexibleInt64(forKey: .resetsAt)
+    resetsAt = container.decodeFlexibleInt64(forKey: .resetsAt)
   }
 }
 
 extension KeyedDecodingContainer {
-  fileprivate func decodeFlexibleDouble(forKey key: Key) throws -> Double? {
-    do {
-      return try decodeIfPresent(Double.self, forKey: key)
-    } catch {
-      let value = try decodeIfPresent(String.self, forKey: key)
-      return value.flatMap(Double.init)
-    }
+  fileprivate func decodeFlexibleDouble(forKey key: Key) -> Double? {
+    let value =
+      (try? decode(Double.self, forKey: key))
+      ?? (try? decode(String.self, forKey: key)).flatMap(Double.init)
+    guard let value, value.isFinite else { return nil }
+    return value
   }
 
-  fileprivate func decodeFlexibleInt(forKey key: Key) throws -> Int? {
-    do {
-      return try decodeIfPresent(Int.self, forKey: key)
-    } catch {
-      if let value = try decodeIfPresent(String.self, forKey: key),
-        let parsed = Int(value)
-      {
-        return parsed
-      }
-      if let value = try decodeIfPresent(Double.self, forKey: key),
-        value.isFinite,
-        value.rounded() == value
-      {
-        return Int(value)
-      }
-      return nil
-    }
+  fileprivate func decodeFlexibleInt(forKey key: Key) -> Int? {
+    if let value = try? decode(Int.self, forKey: key) { return value }
+    if let string = try? decode(String.self, forKey: key) { return Int(string) }
+    return (try? decode(Double.self, forKey: key)).flatMap(Int.init(exactly:))
   }
 
-  fileprivate func decodeFlexibleInt64(forKey key: Key) throws -> Int64? {
-    do {
-      return try decodeIfPresent(Int64.self, forKey: key)
-    } catch {
-      if let value = try decodeIfPresent(String.self, forKey: key) {
-        if let parsed = Int64(value) {
-          return parsed
-        }
-        let formatter = ISO8601DateFormatter()
-        if let date = formatter.date(from: value) {
-          return Int64(date.timeIntervalSince1970)
-        }
-      }
-      if let value = try decodeIfPresent(Double.self, forKey: key),
-        value.isFinite,
-        value.rounded() == value
-      {
-        return Int64(value)
-      }
-      return nil
+  fileprivate func decodeFlexibleInt64(forKey key: Key) -> Int64? {
+    if let value = try? decode(Int64.self, forKey: key) { return value }
+    if let string = try? decode(String.self, forKey: key) {
+      if let value = Int64(string) { return value }
+      return ISO8601DateFormatter().date(from: string).map { Int64($0.timeIntervalSince1970) }
     }
+    return (try? decode(Double.self, forKey: key)).flatMap(Int64.init(exactly:))
   }
 }
 
@@ -211,18 +183,19 @@ public struct TokenUsage: Sendable, Equatable {
   public let lifetimeTokens: Int64?
   public let peakDailyTokens: Int64?
   public let currentStreakDays: Int?
-  public let dailyBuckets: [DailyTokenUsage]
+  public let reportedDailyBuckets: [DailyTokenUsage]?
+  public var dailyBuckets: [DailyTokenUsage] { reportedDailyBuckets ?? [] }
 
   public init(
     lifetimeTokens: Int64?,
     peakDailyTokens: Int64?,
     currentStreakDays: Int?,
-    dailyBuckets: [DailyTokenUsage]
+    dailyBuckets: [DailyTokenUsage]?
   ) {
     self.lifetimeTokens = lifetimeTokens
     self.peakDailyTokens = peakDailyTokens
     self.currentStreakDays = currentStreakDays
-    self.dailyBuckets = dailyBuckets
+    self.reportedDailyBuckets = dailyBuckets
   }
 }
 
@@ -324,6 +297,7 @@ public enum WeeklyUsageSelector {
   private struct Candidate {
     let snapshot: CodexRateLimitSnapshot
     let window: CodexRateLimitWindow
+    let limitID: String
     let sourceName: String?
     let sourcePriority: Int
   }
@@ -337,6 +311,7 @@ public enum WeeklyUsageSelector {
     if let defaultSnapshot = result.rateLimits {
       appendWindows(
         from: defaultSnapshot,
+        limitID: defaultSnapshot.limitId ?? "codex",
         sourceName: defaultSnapshot.limitName ?? defaultSnapshot.limitId,
         sourcePriority: 0,
         to: &candidates
@@ -347,6 +322,7 @@ public enum WeeklyUsageSelector {
       let priority = key == "codex" ? 1 : 2
       appendWindows(
         from: snapshot,
+        limitID: snapshot.limitId ?? key,
         sourceName: snapshot.limitName ?? snapshot.limitId ?? key,
         sourcePriority: priority,
         to: &candidates
@@ -364,10 +340,16 @@ public enum WeeklyUsageSelector {
       return acceptedWindowRange.contains(duration)
     }
 
-    guard let selected = weeklyCandidates.min(by: candidateSort) else {
+    guard !weeklyCandidates.isEmpty else {
       throw UsageSelectionError.noWeeklyWindow
     }
-    guard let rawUsedPercent = selected.window.usedPercent else {
+    let expectedLimitID = result.rateLimits?.limitId ?? "codex"
+    let accountWindows = weeklyCandidates.filter { $0.limitID == expectedLimitID }
+    let eligibleWindows = accountWindows.isEmpty ? weeklyCandidates : accountWindows
+    guard
+      let selected = eligibleWindows.filter({ $0.window.usedPercent != nil })
+        .min(by: candidateSort), let rawUsedPercent = selected.window.usedPercent
+    else {
       throw UsageSelectionError.missingUsagePercent
     }
 
@@ -385,19 +367,19 @@ public enum WeeklyUsageSelector {
       reachedLimitType: selected.snapshot.rateLimitReachedType,
       additionalWindows: selectAdditionalWindows(
         from: candidates,
-        matchingLimitID: selected.snapshot.limitId
+        matchingLimitID: selected.limitID
       )
     )
   }
 
   private static func selectAdditionalWindows(
     from candidates: [Candidate],
-    matchingLimitID: String?
+    matchingLimitID: String
   ) -> [UsageWindow] {
     var seen = Set<String>()
     return candidates.compactMap { candidate in
       guard
-        candidate.snapshot.limitId == matchingLimitID,
+        candidate.limitID == matchingLimitID,
         let duration = candidate.window.windowDurationMins,
         !acceptedWindowRange.contains(duration),
         let usedPercent = candidate.window.usedPercent
@@ -405,12 +387,12 @@ public enum WeeklyUsageSelector {
         return nil
       }
 
-      let reset = candidate.window.resetsAt ?? 0
-      let key = "\(duration)-\(usedPercent)-\(reset)"
+      let reset = candidate.window.resetsAt.map(String.init) ?? "unknown"
+      let key = "\(matchingLimitID)-\(duration)-\(reset)"
       guard seen.insert(key).inserted else { return nil }
 
       return UsageWindow(
-        id: "\(candidate.sourceName ?? "window")-\(duration)-\(reset)",
+        id: key,
         label: candidate.sourceName,
         usedPercent: usedPercent,
         windowDurationMinutes: duration,
@@ -424,6 +406,7 @@ public enum WeeklyUsageSelector {
 
   private static func appendWindows(
     from snapshot: CodexRateLimitSnapshot,
+    limitID: String,
     sourceName: String?,
     sourcePriority: Int,
     to candidates: inout [Candidate]
@@ -433,6 +416,7 @@ public enum WeeklyUsageSelector {
         Candidate(
           snapshot: snapshot,
           window: primary,
+          limitID: limitID,
           sourceName: sourceName,
           sourcePriority: sourcePriority
         )
@@ -443,6 +427,7 @@ public enum WeeklyUsageSelector {
         Candidate(
           snapshot: snapshot,
           window: secondary,
+          limitID: limitID,
           sourceName: sourceName,
           sourcePriority: sourcePriority
         )

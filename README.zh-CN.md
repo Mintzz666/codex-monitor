@@ -16,13 +16,12 @@
 
 ---
 
-## 1.6.1 Gemini 额度
+## 1.6.3 更新
 
-- 菜单栏集中显示 Codex 周额度、Gemini 周额度和 Gemini 5 小时额度。
-- ChatGPT 左侧徽章加入 Gemini 双环，悬停可看重置时间，下方显示 Codex 百分比。
-- 优先查询运行中的 Antigravity 和 Gemini for Mac。如果两个客户端均未返回额度，Monitor 会尝试 Gemini for Mac 自带且已登录的 CLI，两个图形界面关闭时也可查询。
+- Codex、Gemini 和社区重置预测独立刷新。菜单会标明缓存用量，点击版本号可查看新版。
+- 小组件在收到切号清空通知后会移除旧缓存。缺少每日 Token 明细时，图表会显示等待数据。
 
-使用条件见 [1.6.1 发布说明](docs/release-notes/v1.6.1.md)。
+完整变更见 [1.6.3 发布说明](docs/release-notes/v1.6.3.md)。
 
 ## 随手查看，统一管理
 
@@ -80,8 +79,7 @@ Windows 仍属后续移植方向；仓库中的上游 Windows 参考代码不代
 额度由 Monitor 统一采集，外观助手复用本地快照。完整 fork 源码保存在
 [ThirdParty/codex-usage-badge](ThirdParty/codex-usage-badge)，不会一并复制进安装后的应用。
 
-重置标记表示社区记录中的全局事件，不代表你的账号已经重置。预测展示来源提供的
-**24h / 48h** 原始概率和置信度；数据过期或读取失败时隐藏百分比。
+全局重置卡片显示社区来源给出的 **24h / 48h** 概率和置信度。预测过期或读取失败时隐藏百分比。
 
 ## 从源码构建
 

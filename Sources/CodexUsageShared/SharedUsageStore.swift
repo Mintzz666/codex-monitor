@@ -68,6 +68,18 @@ public struct SharedUsageStore {
     guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
     try FileManager.default.removeItem(at: fileURL)
   }
+
+  /// A reachable Monitor can explicitly clear the current account's data.
+  /// Only a disconnected widget falls back to its last local reading.
+  public func widgetSnapshot(after payload: LocalUsageSnapshotPayload?) -> SharedUsageSnapshot? {
+    guard let payload else { return load()?.withoutQuotaMetadata() }
+    guard let snapshot = payload.snapshot?.withoutQuotaMetadata() else {
+      try? clear()
+      return nil
+    }
+    try? save(snapshot)
+    return snapshot
+  }
 }
 
 public struct SharedWidgetPreferences: Codable, Equatable, Sendable {

@@ -13,6 +13,7 @@ struct CodexUsageVerifier {
       try await SharedQuotaChecks.run()
       try await NetworkChecks.run()
       try await verifyLocalSnapshotBridge()
+      try await verifySegmentedWidgetResponse()
       if CommandLine.arguments.contains("--integration") {
         try await runIntegrationCheck()
       }
@@ -113,6 +114,36 @@ struct CodexUsageVerifier {
     )
     try expect(mappedUsage.usedPercent == 42, "从 rateLimitsByLimitId 兜底")
     try expect(mappedUsage.limitName == "codex", "保留 limit ID")
+
+    let partialLimits = try decodeRateLimits(
+      """
+      {
+        "rateLimits":{"primary":{"windowDurationMins":10080},
+          "secondary":{"windowDurationMins":300,"usedPercent":12,"resetsAt":1000}},
+        "rateLimitsByLimitId":{
+          "codex":{"primary":{"windowDurationMins":10080,"usedPercent":36},
+            "secondary":{"windowDurationMins":300,"usedPercent":13,"resetsAt":1000}},
+          "other":{"primary":{"windowDurationMins":60,"usedPercent":42},
+            "secondary":{"windowDurationMins":10080,"usedPercent":88}}
+        }
+      }
+      """)
+    let partialUsage = try WeeklyUsageSelector.select(from: partialLimits, accountPlanType: nil)
+    try expect(partialUsage.usedPercent == 36, "默认周窗口数据不完整时读取同组可用额度")
+    try expect(
+      partialUsage.additionalWindows.map(\.usedPercent) == [12],
+      "附加窗口优先使用默认读数，去除镜像重复并排除其他限额组")
+    let incompleteAccountWindow = try decodeRateLimits(
+      """
+      {"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":"unknown"}},
+       "rateLimitsByLimitId":{"other":{"primary":{"windowDurationMins":10080,"usedPercent":88}}}}
+      """)
+    do {
+      _ = try WeeklyUsageSelector.select(from: incompleteAccountWindow, accountPlanType: nil)
+      throw VerificationFailure("不可使用其他限额组替代缺失的账号周额度")
+    } catch UsageSelectionError.missingUsagePercent {
+      print("PASS 账号周额度缺失时不展示其他组的读数")
+    }
 
     let clampedWeekly = try decodeRateLimits(
       """
@@ -245,8 +276,7 @@ struct CodexUsageVerifier {
     try expect((0...100).contains(snapshot.usedPercent), "实时使用率范围")
     try expect(snapshot.windowDurationMinutes == 10_080, "实时周窗口长度")
     print(
-      "PASS 实时 Codex 数据：已用 \(Int(snapshot.usedPercent.rounded()))%，"
-        + "剩余 \(Int(snapshot.remainingPercent.rounded()))%，"
+      "PASS 实时 Codex 周额度已验证，"
         + String(format: "耗时 %.2f 秒", ProcessInfo.processInfo.systemUptime - started)
         + "，Token 数据\(hasTokenUsage ? "已读取" : "暂不可用")"
     )
@@ -415,6 +445,17 @@ struct CodexUsageVerifier {
 
   private static func verifyAppLanguage() throws {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let previousDay = now.addingTimeInterval(-86_400)
+    for language in AppLanguage.allCases {
+      try expect(
+        language.lastUpdatedDisplayText(previousDay, relativeTo: now)
+          != language.lastUpdatedDisplayText(previousDay, relativeTo: previousDay),
+        "跨日缓存时间包含日期")
+    }
+    try expect(
+      SharedUsageSnapshot.isStale(updatedAt: now.addingTimeInterval(6), relativeTo: now)
+        && !SharedUsageSnapshot.isStale(updatedAt: now, relativeTo: now),
+      "系统时钟回拨后把未来的快照标为缓存")
     let countdownCases: [(TimeInterval?, String?, String?)] = [
       (nil, nil, nil),
       (-1, "等待重置", "Awaiting reset"),
@@ -636,6 +677,16 @@ struct CodexUsageVerifier {
     try expect(
       codexOnly?.snapshot == expected && codexOnly?.geminiQuota == nil, "移除 Gemini 数据后原有回环数据仍可读取")
 
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let widgetCache = SharedUsageStore(directoryURL: directory)
+    let withMetadata = SharedUsageSnapshot(
+      usedPercent: 47, resetsAt: nil, planType: nil, limitName: nil, updatedAt: updatedAt,
+      accountFingerprint: "fixture", rateLimitsJSON: "{}", quotaSourceVersion: 1)
+    _ = widgetCache.widgetSnapshot(after: .init(snapshot: withMetadata, languageCode: "en"))
+    try expect(widgetCache.load() == withMetadata.withoutQuotaMetadata(), "小组件本地缓存只写展示字段")
+    try expect(widgetCache.widgetSnapshot(after: nil) != nil, "Monitor 离线时保留最后一次小组件读数")
+
     server.invalidateSnapshot()
     let invalidatedPayload = await withCheckedContinuation { continuation in
       client.loadPayload { payload in
@@ -647,6 +698,10 @@ struct CodexUsageVerifier {
         && invalidatedPayload?.languageCode == AppLanguage.english.rawValue,
       "账号切换后 loopback 不再返回旧额度并保留语言设置"
     )
+    try expect(
+      widgetCache.widgetSnapshot(after: invalidatedPayload) == nil && widgetCache.load() == nil,
+      "收到账号失效通知后清除小组件磁盘缓存")
+    try expect(widgetCache.widgetSnapshot(after: nil) == nil, "切号后再次离线不会恢复旧读数")
 
     let languagePorts = [basePort + 10, basePort + 11, basePort + 12]
     let languageServer = LocalUsageSnapshotServer(ports: languagePorts)
@@ -672,6 +727,49 @@ struct CodexUsageVerifier {
           == AppLanguage.simplifiedChinese.rawValue,
       "无用量快照时同步 Widget 语言设置"
     )
+  }
+
+  private static func verifySegmentedWidgetResponse() async throws {
+    // A real loopback stream with two writes and an OS-assigned port.
+    let server = Process()
+    let portOutput = Pipe()
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    server.arguments = [
+      "-c",
+      """
+      import socket, time
+      with socket.socket() as listener:
+          listener.bind(("127.0.0.1", 0))
+          listener.listen()
+          listener.settimeout(5)
+          print(listener.getsockname()[1], flush=True)
+          connection, _ = listener.accept()
+          with connection:
+              connection.sendall(b'{"usedPercent":42,')
+              time.sleep(0.12)
+              connection.sendall(b'"updatedAt":1000}')
+      """,
+    ]
+    server.standardOutput = portOutput
+    try server.run()
+    defer {
+      if server.isRunning { server.terminate() }
+      server.waitUntilExit()
+    }
+    let portText = String(decoding: portOutput.fileHandleForReading.availableData, as: UTF8.self)
+    guard let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+      throw VerificationFailure("分段传输测试端口")
+    }
+    let client = LocalUsageSnapshotClient(ports: [port], timeout: 2)
+    let snapshot = await withCheckedContinuation { continuation in
+      client.load { continuation.resume(returning: $0) }
+    }
+    try expect(snapshot?.usedPercent == 42, "分段到达的本机快照在完整接收后解码")
+    for malformed in ["{}", #"{"usedPercent":42,"languageCode":"en"}"#] {
+      let payload = try? JSONDecoder().decode(
+        LocalUsageSnapshotPayload.self, from: Data(malformed.utf8))
+      try expect(payload == nil, "无效快照不能被当作清空小组件缓存的通知")
+    }
   }
 
   private static func decodeRateLimits(_ json: String) throws -> RateLimitsReadResult {

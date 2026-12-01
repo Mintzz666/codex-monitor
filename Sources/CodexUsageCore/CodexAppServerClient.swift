@@ -122,7 +122,7 @@ public actor CodexAppServerClient {
         lifetimeTokens: usage.summary?.lifetimeTokens,
         peakDailyTokens: usage.summary?.peakDailyTokens,
         currentStreakDays: usage.summary?.currentStreakDays,
-        dailyBuckets: (usage.dailyUsageBuckets ?? []).map {
+        dailyBuckets: usage.dailyUsageBuckets?.map {
           DailyTokenUsage(startDate: $0.startDate, tokens: $0.tokens)
         }
       )
@@ -160,13 +160,10 @@ public actor CodexAppServerClient {
           rateLimitsJSON: sanitizedJSON
         )
       }
-
-      guard CredentialIdentity.currentFingerprint() == credentialIdentity.fingerprint
-      else {
-        throw CredentialIdentityError.accountChanged
-      }
     }
-
+    guard CredentialIdentity.currentFingerprint() == credentialIdentity?.fingerprint else {
+      throw CredentialIdentityError.accountChanged
+    }
     return snapshot
   }
 }

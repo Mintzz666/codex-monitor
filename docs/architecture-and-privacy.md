@@ -14,6 +14,9 @@ Codex Monitor ── unauthenticated public JSON ──► codex-reset.com
 
 WidgetKit reads a sanitized App Group snapshot. Supported development and ad-hoc
 configurations can provide widget data through the local loopback usage bridge.
+The widget waits for the complete TCP response and keeps display fields in its
+private fallback cache. If Monitor responds with an empty account snapshot, the
+widget clears that cache. If Monitor is unreachable, it can show the last reading.
 
 Monitor adds the Gemini weekly and 5-hour values, reset times and fetch time to
 the same loopback response for the sidebar badge. It holds Gemini readings in

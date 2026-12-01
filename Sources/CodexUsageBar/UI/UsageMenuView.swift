@@ -5,6 +5,9 @@ import SwiftUI
 
 struct UsageMenuView: View {
   static let width: CGFloat = 344
+  private static let version =
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    ?? ProcessInfo.processInfo.environment["CODEX_USAGE_BAR_DOCUMENTATION_VERSION"]
 
   @ObservedObject var viewModel: UsageViewModel
   @ObservedObject var badgeIntegrationModel: BadgeIntegrationViewModel
@@ -27,10 +30,6 @@ struct UsageMenuView: View {
     .padding(14)
     .frame(width: Self.width)
     .environment(\.locale, language.locale)
-    .task {
-      await viewModel.refreshIfStale()
-      badgeIntegrationModel.refresh()
-    }
   }
 
   @ViewBuilder
@@ -47,9 +46,20 @@ struct UsageMenuView: View {
       VStack(alignment: .leading, spacing: 3) {
         Text("Codex Monitor")
           .font(.system(size: 16, weight: .bold, design: .rounded))
-        Text(language.menuDateText(Date()))
-          .font(.caption2)
-          .foregroundStyle(.secondary)
+        HStack(spacing: 6) {
+          Text(language.menuDateText(Date()))
+          if let version = Self.version {
+            Link("v\(version) ↗", destination: Self.releasesURL)
+              .buttonStyle(.plain)
+              .foregroundStyle(Color.accentColor)
+              .help(language == .simplifiedChinese ? "查看新版和发布说明" : "View releases and downloads")
+              .accessibilityLabel(
+                language == .simplifiedChinese
+                  ? "版本 \(version)，查看新版" : "Version \(version), view releases")
+          }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
       }
 
       Spacer()
@@ -88,11 +98,10 @@ struct UsageMenuView: View {
           .font(.headline)
         Spacer(minLength: 4)
         if let geminiQuota = viewModel.geminiQuota {
-          Text(geminiFreshnessText(geminiQuota.fetchedAt))
+          let stale = viewModel.geminiQuotaIsStale || geminiQuota.isStale()
+          Text(geminiFreshnessText(geminiQuota.fetchedAt, stale: stale))
             .font(.system(size: 9))
-            .foregroundStyle(
-              viewModel.geminiQuotaIsStale ? Color.orange : Color.secondary
-            )
+            .foregroundStyle(stale ? Color.orange : Color.secondary)
             .lineLimit(1)
         }
       }
@@ -262,12 +271,15 @@ struct UsageMenuView: View {
     return "Resets in \(minutes)m"
   }
 
-  private func geminiFreshnessText(_ date: Date) -> String {
+  private static let releasesURL = URL(
+    string: "https://github.com/Mintzz666/codex-monitor/releases/latest")!
+
+  private func geminiFreshnessText(_ date: Date, stale: Bool) -> String {
     let updated = language.lastUpdatedDisplayText(date)
-    if viewModel.geminiQuotaIsStale {
+    if stale {
       return language == .simplifiedChinese
-        ? "Gemini 数据可能已过期 · \(updated)"
-        : "Gemini data may be stale · \(updated)"
+        ? "Gemini 缓存 · \(updated)"
+        : "Gemini cached · \(updated)"
     }
     return language == .simplifiedChinese
       ? "Gemini 更新 · \(updated)"
@@ -379,7 +391,7 @@ struct UsageMenuView: View {
         Spacer(minLength: 4)
         Text(viewModel.lastUpdatedDisplayText(for: language))
           .font(.caption2.monospacedDigit())
-          .foregroundStyle(.secondary)
+          .foregroundStyle(viewModel.isShowingCachedQuota ? Color.orange : Color.secondary)
           .help("\(language.text(.refreshTime)) · \(autoRefreshText)")
         Button {
           Task { await viewModel.refresh(forceRadar: true) }
@@ -397,6 +409,19 @@ struct UsageMenuView: View {
       }
       .font(.caption)
       .buttonStyle(.plain)
+
+      if viewModel.launchAtLoginRequiresApproval {
+        HStack {
+          Text(language == .simplifiedChinese ? "登录启动等待系统批准" : "Login item approval needed")
+          Spacer()
+          Button(language == .simplifiedChinese ? "打开系统设置" : "Open System Settings") {
+            viewModel.openLoginSettings()
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(Color.accentColor)
+        }
+        .font(.caption)
+      }
 
       if let launchAtLoginError =
         viewModel.launchAtLoginErrorText(for: language)

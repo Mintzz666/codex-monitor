@@ -22,6 +22,34 @@ public struct LocalUsageSnapshotPayload: Codable, Equatable, Sendable {
     self.languageCode = languageCode
     self.geminiQuota = geminiQuota
   }
+
+  private enum LegacyKeys: String, CodingKey { case usedPercent, updatedAt }
+  private enum CodingKeys: String, CodingKey { case snapshot, languageCode, geminiQuota }
+
+  public init(from decoder: Decoder) throws {
+    let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+    if legacy.contains(.usedPercent) || legacy.contains(.updatedAt) {
+      let snapshot = try SharedUsageSnapshot(from: decoder)
+      self.init(snapshot: snapshot, languageCode: snapshot.languageCode)
+      return
+    }
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    let snapshot = try fields.decodeIfPresent(SharedUsageSnapshot.self, forKey: .snapshot)
+    let language = try fields.decodeIfPresent(String.self, forKey: .languageCode)
+    let gemini = try fields.decodeIfPresent(GeminiQuotaSnapshot.self, forKey: .geminiQuota)
+    guard fields.contains(.snapshot) || language != nil || gemini != nil else {
+      throw DecodingError.dataCorrupted(
+        .init(codingPath: decoder.codingPath, debugDescription: "Unrecognized Monitor snapshot"))
+    }
+    self.init(snapshot: snapshot, languageCode: language, geminiQuota: gemini)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var fields = encoder.container(keyedBy: CodingKeys.self)
+    try fields.encode(snapshot, forKey: .snapshot)
+    try fields.encodeIfPresent(languageCode, forKey: .languageCode)
+    try fields.encodeIfPresent(geminiQuota, forKey: .geminiQuota)
+  }
 }
 
 public final class LocalUsageSnapshotServer: @unchecked Sendable {
@@ -296,31 +324,29 @@ public final class LocalUsageSnapshotClient: @unchecked Sendable {
       }
     }
 
+    var buffer = Data()
+    let limit = LocalUsageSnapshotBridgeConfiguration.maximumPayloadSize
+    func receiveNextChunk() {
+      connection.receive(minimumIncompleteLength: 1, maximumLength: limit + 1 - buffer.count) {
+        data, _, isComplete, error in
+        guard !completed else { return }
+        if let data { buffer.append(data) }
+        guard error == nil, buffer.count <= limit else {
+          finish(nil)
+          return
+        }
+        if isComplete {
+          finish(try? JSONDecoder().decode(LocalUsageSnapshotPayload.self, from: buffer))
+        } else {
+          receiveNextChunk()
+        }
+      }
+    }
+
     connection.stateUpdateHandler = { state in
       switch state {
       case .ready:
-        connection.receive(
-          minimumIncompleteLength: 1,
-          maximumLength:
-            LocalUsageSnapshotBridgeConfiguration.maximumPayloadSize
-        ) { data, _, _, _ in
-          let payload = data.flatMap { data in
-            if let snapshot = try? JSONDecoder().decode(
-              SharedUsageSnapshot.self,
-              from: data
-            ) {
-              return LocalUsageSnapshotPayload(
-                snapshot: snapshot,
-                languageCode: snapshot.languageCode
-              )
-            }
-            return try? JSONDecoder().decode(
-              LocalUsageSnapshotPayload.self,
-              from: data
-            )
-          }
-          finish(payload)
-        }
+        receiveNextChunk()
       case .failed, .cancelled:
         finish(nil)
       default:

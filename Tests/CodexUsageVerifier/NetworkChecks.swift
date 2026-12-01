@@ -284,7 +284,7 @@ enum NetworkChecks {
     let elapsed = Date().timeIntervalSince(startedAt)
 
     try expect(
-      snapshot.usedPercent == 12.5 && elapsed < 2.5,
+      snapshot.usedPercent == 12.5 && snapshot.tokenUsage == nil && elapsed < 2.5,
       "可选 account/usage/read 未返回时及时交付已收到的 quota"
     )
   }
@@ -337,6 +337,7 @@ enum NetworkChecks {
         && readInteger(at: launchCount) == 1,
       "-32602 后无 params 同进程回退并成功"
     )
+    try expect(snapshot.tokenUsage?.reportedDailyBuckets == nil, "只返回额度时保留每日 Token 数据缺失状态")
   }
 
   private static let accountReply =

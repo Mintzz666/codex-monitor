@@ -76,14 +76,8 @@ private struct UsageTimelineProvider: TimelineProvider {
         languageCode: languageCode,
         subscriptionID: subscriptionID
       )
-      let routineRefresh = now.addingTimeInterval(60)
-      let refreshDate =
-        snapshot?.resetsAt.map {
-          min(routineRefresh, max(now.addingTimeInterval(60), $0))
-        } ?? routineRefresh
-
       completion(
-        Timeline(entries: [entry], policy: .after(refreshDate))
+        Timeline(entries: [entry], policy: .after(now.addingTimeInterval(60)))
       )
     }
   }
@@ -105,26 +99,22 @@ private struct UsageTimelineProvider: TimelineProvider {
     }
 
     localClient.loadPayload { payload in
-      let snapshot = payload?.snapshot ?? widgetCacheStore.load()
+      let snapshot = widgetCacheStore.widgetSnapshot(after: payload)
+      let cachedPreferences = widgetPreferencesCacheStore.load()
       let languageCode =
         payload?.languageCode
         ?? sharedLanguageCode
-        ?? widgetPreferencesCacheStore.load()?.languageCode
+        ?? cachedPreferences?.languageCode
         ?? snapshot?.languageCode
       let subscriptionID =
         sharedSubscriptionID
         ?? snapshot?.subscriptionID
+        ?? cachedPreferences?.subscriptionID
 
-      if let networkSnapshot = payload?.snapshot {
-        try? widgetCacheStore.save(networkSnapshot)
-      }
       if let languageCode {
-        try? widgetPreferencesCacheStore.save(
-          SharedWidgetPreferences(
-            languageCode: languageCode,
-            subscriptionID: subscriptionID
-          )
-        )
+        let preferences = SharedWidgetPreferences(
+          languageCode: languageCode, subscriptionID: subscriptionID)
+        if preferences != cachedPreferences { try? widgetPreferencesCacheStore.save(preferences) }
       }
 
       completion(snapshot, languageCode, subscriptionID)

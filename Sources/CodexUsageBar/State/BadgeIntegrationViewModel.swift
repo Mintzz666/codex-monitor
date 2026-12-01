@@ -54,11 +54,18 @@ final class BadgeIntegrationViewModel: ObservableObject {
   }
 
   func summary(for language: AppLanguage) -> String {
+    if isWorking { return language == .simplifiedChinese ? "处理中" : "Working" }
+    if lastCommandError != nil {
+      return language == .simplifiedChinese ? "操作失败，查看详情" : "Operation failed"
+    }
     guard let report else {
       return language == .simplifiedChinese ? "尚未检查" : "Not checked"
     }
     if report.overall == "healthy" {
       return language == .simplifiedChinese ? "已连接" : "Connected"
+    }
+    if report.chatGPTInstalled == false {
+      return language == .simplifiedChinese ? "需要 ChatGPT 桌面版" : "ChatGPT app required"
     }
     if report.cdpReachable == false {
       return language == .simplifiedChinese ? "等待 ChatGPT 连接" : "Waiting for ChatGPT"
@@ -69,14 +76,16 @@ final class BadgeIntegrationViewModel: ObservableObject {
     return language == .simplifiedChinese ? "需要检查" : "Needs attention"
   }
 
-  var isHealthy: Bool { report?.overall == "healthy" }
+  var isHealthy: Bool { lastCommandError == nil && report?.overall == "healthy" }
 
   private func run(action: String) {
     guard !isWorking else { return }
+    lastCheckAt = Date()
     guard
       let scriptURL = Bundle.main.resourceURL?
         .appendingPathComponent("CodexUsageBadge", isDirectory: true)
-        .appendingPathComponent("health.cjs")
+        .appendingPathComponent("health.cjs"),
+      FileManager.default.isReadableFile(atPath: scriptURL.path)
     else {
       lastCommandError = "The bundled appearance helper is missing."
       return

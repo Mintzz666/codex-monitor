@@ -6,6 +6,7 @@
 - Full Xcode with a Swift 6.3-capable toolchain / 完整 Xcode 与支持 Swift 6.3 的工具链
 - The official Codex CLI/app installed and signed in / 已安装并登录官方 Codex CLI/App
 - XcodeGen only when project files must be regenerated / 仅重新生成工程时需要 XcodeGen
+- Node.js 24+ for Badge tests. Make uses the ChatGPT or Codex bundled runtime when available, then `node` on PATH. Set `CODEX_BADGE_NODE` to select another runtime.
 
 Check the local toolchain:
 
@@ -126,8 +127,8 @@ percentages while preserving cached history.
 
 Gemini weekly and 5-hour quota are optional. Sign in to Antigravity or Gemini
 for Mac. When both desktop apps are closed, Monitor uses Gemini for Mac's
-bundled `agy` CLI (1.1.11 or later) with its existing sign-in. The menu and the
-current sidebar badge show both windows whenever quota data is available.
+bundled `agy` CLI (1.1.11 or later) with its existing sign-in. The menu shows
+each Gemini window for which the client returns a reading.
 
 ## 6. Common failures / 常见问题
 
@@ -135,7 +136,7 @@ current sidebar badge show both windows whenever quota data is available.
 
 - Confirm the official Codex CLI/app is installed and signed in.
 - Run `codex --version` in Terminal.
-- Run `make integration-test` from the repository.
+- While Monitor is running, check the shared quota snapshot in the appearance panel. To use `make integration-test`, quit Monitor first so only one live collector runs.
 - If using a custom binary, launch with a valid `CODEX_BINARY_PATH`.
 - When using Clash, keep its normal system proxy enabled. GUI launches now
   inherit the active macOS HTTP/HTTPS proxy without shell configuration or a
@@ -165,8 +166,7 @@ Token 用量，再把脱敏快照通过 App Group 提供给小组件；受支持
 代理，应用自动读取当前端口，不修改全局网络设置。面板高度随内容
 调整，在屏幕高度不足时可滚动；小组件由 WidgetKit 安排刷新。公开源码使用
 `com.example` 占位标识，正式签名时必须替换为你自己团队下的唯一 Bundle ID
-与 App Group。每日 Token 图表会按本机时区标记社区记录中已确认的全局
-重置，点击可查看 Tibo 原帖；这不代表个人账号已获得重置。图表下方只显示
-codex-reset.com 提供的 24 小时和 48 小时预测与置信度、更新时间。应用每约
+与 App Group。大号桌面小组件显示最近七天的每日 Token 统计。菜单中的全局重置卡片显示
+codex-reset.com 提供的 24 小时和 48 小时预测、置信度和更新时间。应用每约
 5 分钟检查一次，支持手动刷新；不向来源发送账号、凭据或用量数据。数据
 过期或来源检查失败时隐藏百分比，并保留缓存的历史记录。
