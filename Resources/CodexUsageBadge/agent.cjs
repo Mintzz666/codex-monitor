@@ -210,7 +210,7 @@ class AppServerClient extends require('node:events').EventEmitter {
 }
 
 function installUsageBadge() {
-  const VERSION = 49;
+  const VERSION = 50;
   const KEY = '__codexUsageBadge';
   if (window[KEY]?.version === VERSION) {
     window[KEY].place();
@@ -259,6 +259,33 @@ function installUsageBadge() {
       <span class="codex-label">Codex</span><span class="codex-number">—</span>
     </div>`;
   badge.append(primaryMeter, secondaryMeter, combinedPanel);
+  const footerPanel = document.createElement('div');
+  footerPanel.className = 'gemini-footer';
+  const logo = document.createElement('span');
+  logo.className = 'gemini-spark';
+  logo.setAttribute('aria-hidden', 'true');
+  footerPanel.append(logo);
+  const footerRows = ['fiveHour', 'weekly'].map((key, index) => {
+    const row = document.createElement('div');
+    row.className = 'gemini-footer-row';
+    row.dataset.window = key;
+    row.setAttribute('role', 'meter');
+    row.setAttribute('aria-label', index === 0 ? 'Gemini 5h额度' : 'Gemini 周额度');
+    row.setAttribute('aria-valuemin', '0');
+    row.setAttribute('aria-valuemax', '100');
+    const label = document.createElement('span');
+    label.textContent = index === 0 ? '5h' : '周';
+    const track = document.createElement('span');
+    track.className = 'gemini-bar';
+    const fill = document.createElement('span');
+    fill.className = 'gemini-fill';
+    track.append(fill);
+    const number = document.createElement('span');
+    number.className = 'gemini-percent';
+    row.append(label, track, number);
+    footerPanel.append(row);
+    return { key, row, fill, number };
+  });
   const tooltip = document.createElement('div');
   tooltip.id = 'codex-usage-tooltip';
   tooltip.setAttribute('role', 'tooltip');
@@ -359,6 +386,27 @@ function installUsageBadge() {
     @media (prefers-color-scheme: dark) {
       html:not(.light):not([data-theme="light"]) #codex-usage-badge { ${darkPalette} }
     }
+    #codex-usage-badge[data-layout="footer"] {
+      width: auto; height: auto; flex: 0 0 auto; padding: 0; margin: 0; color: inherit;
+      border: 0; border-radius: 4px; background: none; box-shadow: none;
+    }
+    #codex-usage-badge .gemini-footer {
+      display: grid; grid-template-columns: auto auto; align-items: center; column-gap: 5px; row-gap: 1px;
+      font: 500 10px/12px -apple-system, BlinkMacSystemFont, sans-serif; font-variant-numeric: tabular-nums;
+    }
+    #codex-usage-badge .gemini-spark {
+      grid-row: span 2; width: 16px; height: 16px;
+      background: conic-gradient(from 0deg, #4285f4, #d85068 25%, #fbbc04 50%, #34a853 75%, #4285f4);
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 0Q13 10.8 24 12Q13 13.2 12 24Q10.8 13.2 0 12Q10.8 10.8 12 0Z'/%3E%3C/svg%3E") center/contain no-repeat;
+    }
+    #codex-usage-badge .gemini-footer-row {
+      display: grid; grid-template-columns: 1.5em clamp(24px, 16cqw, 55px) 4ch;
+      column-gap: 3px; align-items: center;
+    }
+    #codex-usage-badge .gemini-bar { height: 4px; background: color-mix(in srgb, currentColor 13%, transparent); border-radius: 4px; overflow: hidden; }
+    #codex-usage-badge .gemini-fill { display: block; height: 100%; border-radius: inherit; background: #73a9ee; }
+    #codex-usage-badge [data-window="weekly"] .gemini-fill { background: #7bc889; }
+    #codex-usage-badge .gemini-percent { text-align: end; }
     #codex-usage-tooltip {
       box-sizing: border-box; position: fixed; z-index: 2147483000;
       max-width: min(300px, calc(100vw - 16px)); padding: 10px 12px;
@@ -384,6 +432,7 @@ function installUsageBadge() {
   let placementTimer = null;
   let hoverTimer = null;
   let rail = null;
+  let footerSlot = null;
   let disposed = false;
   // A dead agent must not leave a healthy-looking quota indefinitely.
   function expireValue() {
@@ -478,6 +527,29 @@ function installUsageBadge() {
     codexSummary.dataset.tone = value.tone;
   }
   function render() {
+    if (footerSlot) {
+      primaryMeter.hidden = secondaryMeter.hidden = combinedPanel.hidden = true;
+      badge.dataset.mode = 'gemini';
+      badge.setAttribute('role', 'group');
+      badge.setAttribute('aria-label', 'Gemini 剩余额度');
+      for (const attr of ['aria-valuemin', 'aria-valuemax', 'aria-valuenow', 'aria-valuetext']) badge.removeAttribute(attr);
+      const titles = [];
+      for (const { key, row, fill, number } of footerRows) {
+        const meter = value.geminiQuota?.[key];
+        const valid = !value.stale && Number.isFinite(meter?.percent) && meter.percent >= 0 && meter.percent <= 100;
+        const percent = valid ? Math.round(meter.percent) : null;
+        const title = valid ? meter.title : row.getAttribute('aria-label') + '：暂不可用';
+        const text = valid ? percent + '%' : '—';
+        if (number.textContent !== text) number.textContent = text;
+        fill.style.width = (percent ?? 0) + '%';
+        if (valid) row.setAttribute('aria-valuenow', String(percent));
+        else row.removeAttribute('aria-valuenow');
+        row.setAttribute('aria-valuetext', title);
+        titles.push(title);
+      }
+      tooltip.textContent = titles.join('\n');
+      return;
+    }
     const combined = value.mode === 'combined' && !!value.geminiQuota;
     const dual = value.mode === 'dual' && value.rings?.length === 2;
     const percent = Number.isFinite(value.percent) ? Math.max(0, Math.min(100, Math.round(value.percent))) : null;
@@ -509,6 +581,28 @@ function installUsageBadge() {
     if (disposed || !document.body) return;
     if (!style.isConnected) (document.head ?? document.documentElement).appendChild(style);
     if (!tooltip.isConnected) document.body.appendChild(tooltip);
+    // Expanded account footer: the trailing flex slot owns the native quota control.
+    // Insert a sibling so its button keeps its original focus and click targets.
+    const slot = [...document.querySelectorAll('.h-toolbar.px-row-x > .items-center.gap-1.pe-row-x')]
+      .find(el => visible(el.parentElement) && el.parentElement.getBoundingClientRect().width >= 185);
+    if (slot) {
+      if (footerSlot !== slot) {
+        footerSlot = slot;
+        badge.dataset.layout = 'footer';
+        badge.append(footerPanel);
+        render();
+      }
+      badge.hidden = false;
+      if (slot.children[0] !== badge) slot.insertBefore(badge, slot.children[0] ?? null);
+      if (!tooltip.hidden) positionTooltip();
+      return;
+    }
+    if (footerSlot) {
+      footerSlot = null;
+      delete badge.dataset.layout;
+      footerPanel.remove();
+      render();
+    }
     const nextRail = [...document.querySelectorAll('nav[data-app-navigation-rail]')].find(visible);
     if (rail !== nextRail) {
       if (rail) resizeObserver.unobserve(rail);
@@ -549,7 +643,7 @@ function installUsageBadge() {
     place,
     update(next) { value = { ...value, ...next }; expireValue(); render(); place(); },
     status() {
-      return { version: VERSION, placed: badge.parentElement === rail && visible(badge) && !badge.hidden,
+      return { version: VERSION, placed: badge.parentElement === (footerSlot ?? rail) && visible(badge) && !badge.hidden,
         percent: value.percent, windowLabel: value.windowLabel, tone: value.tone, mode: value.mode, rings: value.rings,
         geminiQuota: value.geminiQuota ?? null, updatedAt: value.updatedAt ?? null, stale: value.stale ?? false,
         badgeCount: document.querySelectorAll('#codex-usage-badge').length };

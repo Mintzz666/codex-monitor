@@ -132,6 +132,9 @@ function createBadgeDocument(height = 270) {
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
     querySelectorAll(selector) {
       const matches = element => {
+        if (selector === '.h-toolbar.px-row-x > .items-center.gap-1.pe-row-x') {
+          return element.className === 'items-center gap-1 pe-row-x' && element.parentElement?.className === 'h-toolbar px-row-x';
+        }
         if (selector.startsWith('.')) return element.className.split(/\s+/).includes(selector.slice(1));
         if (selector.startsWith('#')) return element.id === selector.slice(1);
         if (selector.startsWith('nav[')) return element.tagName === 'NAV' && element.getAttribute('data-app-navigation-rail') !== null;
@@ -298,4 +301,47 @@ test('combined pill keeps footer placement and accessibility, then clears stale 
   assert.equal(runtime.badge.querySelector('.usage-secondary').querySelector('.usage-number').textContent, '73%');
   assert.equal(runtime.badge.getAttribute('aria-label'), 'Codex 剩余用量');
   api.destroy();
+});
+
+test('expanded footer groups the two Gemini windows before the native control across updates and remounts', () => {
+  const { document, window, badge } = createBadgeRuntime();
+  const api = window.__codexUsageBadge;
+  function mountFooter() {
+    const footer = document.createElement('div');
+    footer.className = 'h-toolbar px-row-x';
+    footer.getBoundingClientRect = () => ({ width: 300, height: 44 });
+    const slot = document.createElement('div');
+    slot.className = 'items-center gap-1 pe-row-x';
+    const ring = document.createElement('button');
+    slot.append(ring);
+    footer.append(slot);
+    document.body.append(footer);
+    return { footer, slot, ring };
+  }
+  let { footer, slot, ring } = mountFooter();
+  const data = agent.formatRateLimits({ ...codexPlus, geminiQuota: {
+    fiveHour: { remainingPercent: 0 }, weekly: { remainingPercent: 100 }, fetchedAt: Date.now()
+  } });
+  api.update({ ...data, updatedAt: Date.now() });
+  assert.deepEqual(slot.children, [badge, ring]);
+  const rows = badge.querySelectorAll('.gemini-footer-row');
+  const readings = () => rows.map(row => row.querySelector('.gemini-percent').textContent);
+  assert.deepEqual(rows.map(row => row.dataset.window), ['fiveHour', 'weekly']);
+  assert.deepEqual(readings(), ['0%', '100%']);
+  assert.deepEqual(rows.map(row => row.querySelector('.gemini-fill').style.width), ['0%', '100%']);
+  assert.equal(badge.getAttribute('aria-label'), 'Gemini 剩余额度');
+  assert.equal(badge.querySelector('.usage-primary').hidden, true);
+  assert.equal(api.status().placed, true);
+  footer.remove();
+  ({ footer, slot, ring } = mountFooter());
+  api.place();
+  assert.deepEqual(slot.children, [badge, ring]);
+  assert.equal(document.querySelectorAll('#codex-usage-badge').length, 1);
+  api.update({ ...data, updatedAt: Date.now() - 151000 });
+  assert.deepEqual(readings(), ['—', '—']);
+  api.update(agent.formatRateLimits(codexPlus));
+  assert.deepEqual(readings(), ['—', '—']);
+  assert.deepEqual(rows.map(row => row.getAttribute('aria-valuenow')), [null, null]);
+  api.destroy();
+  assert.deepEqual(slot.children, [ring]);
 });

@@ -9,8 +9,8 @@ const { execFileSync } = require('node:child_process');
 const SUPPORT = path.join(os.homedir(), 'Library/Application Support/CodexUsageBadge');
 const CHATGPT_APP = process.env.CODEX_BADGE_APP || '/Applications/ChatGPT.app';
 process.env.CODEX_BADGE_APP = CHATGPT_APP;
-const EXPECTED_BADGE_SHA256 = '8cd9c71f92a204878d0b069f519f4e6495c234febebc20d1c973c08e925eeff7';
-const UI_BADGE_VERSION = 49;
+const EXPECTED_BADGE_SHA256 = '431b9d6c936970c317a49b3b9fc67417b59e4537a3a98631eb3a8af07a3f1564';
+const UI_BADGE_VERSION = 50;
 const PROJECT_COLORS_VERSION = 5;
 const THREAD_TOKENS_VERSION = 13;
 

@@ -29,12 +29,9 @@ one place. No separate Badge installation is required.
 <p align="center"><img src="docs/images/usage-popover-en.png" width="344" alt="Codex Monitor English menu preview with example usage values" /></p>
 <p align="center"><sub>Preview with example usage values. The app supports English and Simplified Chinese.</sub></p>
 
-## Changes in 1.6.3
+## Changes in 1.6.4
 
-- Codex, Gemini and the community reset forecast refresh independently. The menu labels cached quota and links to the latest release.
-- The widget clears its fallback cache when Monitor reports that the account snapshot is empty. Its chart shows when daily token statistics are unavailable.
-
-See the [1.6.3 release notes](docs/release-notes/v1.6.3.md) for details.
+In the expanded sidebar, a Gemini star marks the blue five-hour and green weekly bars. Each bar shows its remaining percentage beside the native Codex ring. See the [1.6.4 notes](docs/release-notes/v1.6.4.md).
 
 ## Sidebar colors that stay with your projects
 
