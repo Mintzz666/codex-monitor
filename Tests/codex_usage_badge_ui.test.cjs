@@ -303,7 +303,7 @@ test('combined pill keeps footer placement and accessibility, then clears stale 
   api.destroy();
 });
 
-test('expanded footer groups the two Gemini windows before the native control across updates and remounts', () => {
+test('expanded footer shows reset cards on hover, drops stale details and survives remounts', async () => {
   const { document, window, badge } = createBadgeRuntime();
   const api = window.__codexUsageBadge;
   function mountFooter() {
@@ -319,7 +319,9 @@ test('expanded footer groups the two Gemini windows before the native control ac
     return { footer, slot, ring };
   }
   let { footer, slot, ring } = mountFooter();
-  const data = agent.formatRateLimits({ ...codexPlus, geminiQuota: {
+  const data = agent.formatRateLimits({ ...codexPlus,
+    rateLimitResetCredits: { availableCount: 2, nextExpiresAt: Date.UTC(2038, 1, 1, 17, 35) / 1000, detailsComplete: true },
+    geminiQuota: {
     fiveHour: { remainingPercent: 0 }, weekly: { remainingPercent: 100 }, fetchedAt: Date.now()
   } });
   api.update({ ...data, updatedAt: Date.now() });
@@ -332,16 +334,43 @@ test('expanded footer groups the two Gemini windows before the native control ac
   assert.equal(badge.getAttribute('aria-label'), 'Gemini 剩余额度');
   assert.equal(badge.querySelector('.usage-primary').hidden, true);
   assert.equal(api.status().placed, true);
+  badge.dispatch('mouseenter');
+  await new Promise(resolve => setTimeout(resolve, 380));
+  const tip = document.querySelectorAll('#codex-usage-tooltip')[0];
+  assert.equal(tip.hidden, false);
+  assert.match(tip.textContent, /Gemini 5h额度.*\nGemini 周额度.*\nGemini 更新：.*SIN/);
+  assert.match(tip.textContent, /Codex 重置卡：2 张可用\n最近到期：2038\/02\/02 01:35（新加坡时间）/);
+  badge.dispatch('mouseleave');
+  assert.equal(tip.hidden, true);
   footer.remove();
   ({ footer, slot, ring } = mountFooter());
   api.place();
   assert.deepEqual(slot.children, [badge, ring]);
   assert.equal(document.querySelectorAll('#codex-usage-badge').length, 1);
   api.update({ ...data, updatedAt: Date.now() - 151000 });
+  assert.match(tip.textContent, /Codex 重置卡：暂不可用/);
+  assert.doesNotMatch(tip.textContent, /2038|2 张/);
   assert.deepEqual(readings(), ['—', '—']);
   api.update(agent.formatRateLimits(codexPlus));
   assert.deepEqual(readings(), ['—', '—']);
   assert.deepEqual(rows.map(row => row.getAttribute('aria-valuenow')), [null, null]);
   api.destroy();
   assert.deepEqual(slot.children, [ring]);
+});
+
+test('credit summaries distinguish zero, unavailable and incomplete details', () => {
+  const cards = summary => agent.formatRateLimits({ ...codexPlus, rateLimitResetCredits: summary }).resetCredits;
+  assert.equal(cards(null), null);
+  assert.deepEqual(cards({ availableCount: 0 }).lines, ['Codex 重置卡：0 张可用']);
+  assert.deepEqual(cards({ availableCount: 3, credits: null }).lines,
+    ['Codex 重置卡：3 张可用', '最近到期：暂未获取']);
+  const row = { status: 'available', resetType: 'codexRateLimits', expiresAt: 2208988800 };
+  const partial = cards({ availableCount: 3, credits: [
+    row, { ...row, expiresAt: 1234 }, { ...row, status: 'redeemed', expiresAt: 2145916800 },
+    { ...row, resetType: 'unknown', expiresAt: 2145916800 }
+  ] });
+  assert.equal(partial.expiresAt, row.expiresAt * 1000);
+  assert.match(partial.lines[1], /已知最早到期/);
+  assert.equal(cards({ availableCount: 1, detailsComplete: true }).lines[1], '有效期：长期有效');
+  assert.equal(cards({ availableCount: 1, nextExpiresAt: 1234 }), null);
 });

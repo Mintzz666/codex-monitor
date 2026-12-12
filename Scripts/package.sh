@@ -16,7 +16,7 @@ ICON_PATH="$APP_DIR/Contents/Resources/AppIcon.icns"
 APP_EXECUTABLE="$APP_DIR/Contents/MacOS/$APP_NAME"
 WIDGET_EXECUTABLE="$WIDGET_DIR/Contents/MacOS/CodexMonitorWidget"
 BADGE_RESOURCES="$ROOT/Resources/CodexUsageBadge"
-PINNED_BADGE_SHA256="431b9d6c936970c317a49b3b9fc67417b59e4537a3a98631eb3a8af07a3f1564"
+PINNED_BADGE_SHA256="15d6ef66ddea7b6254990e2548e52f045a6d4015188a00138ceb695f87d74083"
 
 cd "$ROOT"
 
@@ -110,10 +110,10 @@ if [[ ! -f "$APP_EXECUTABLE" || ! -f "$WIDGET_EXECUTABLE" ]]; then
   exit 1
 fi
 
-# Xcode release products can retain DWARF paths that disclose the build machine's
-# local username and checkout path. Remove debug symbols before distribution.
-strip -S "$APP_EXECUTABLE"
-strip -S "$WIDGET_EXECUTABLE"
+# Remove debug paths and local symbols before signing. Keep external symbols
+# and both architectures for the app and its WidgetKit extension.
+strip -S -x "$APP_EXECUTABLE"
+strip -S -x "$WIDGET_EXECUTABLE"
 
 TEMPORARY_ENTITLEMENTS="$(mktemp -d)"
 trap 'rm -rf "$TEMPORARY_ENTITLEMENTS"' EXIT

@@ -17,12 +17,30 @@ function durationLabel(minutes) {
   return Number.isFinite(minutes) && minutes > 0 ? `${minutes}分钟` : '额度';
 }
 function formatResetCredits(response) {
-  const credits = response?.rateLimitResetCredits;
-  if (!credits || typeof credits !== 'object') return [];
-  const available = Array.isArray(credits.credits) ? credits.credits.filter(c => c?.status === 'available' && c?.resetType === 'codexRateLimits') : [];
-  const count = Number.isFinite(Number(credits.availableCount)) ? Math.max(0, Math.floor(Number(credits.availableCount))) : available.length;
-  const expiry = formatResetTime(available.map(c=>c.expiresAt).filter(v=>Number.isFinite(v)&&v>0).sort((a,b)=>a-b)[0]);
-  return [`重置卡：${count} 张可用`, ...(count && expiry ? [`最近到期：${expiry}`] : [])];
+  const summary = response?.rateLimitResetCredits;
+  if (!isRecord(summary)) return null;
+  const rows = Array.isArray(summary.credits) ? summary.credits.filter(row =>
+    row?.status === 'available' && row.resetType === 'codexRateLimits'
+      && (row.expiresAt === null || (Number.isFinite(row.expiresAt) && row.expiresAt * 1000 > Date.now()))) : null;
+  const count = summary.availableCount ?? rows?.length;
+  if (!Number.isSafeInteger(count) || count < 0) return null;
+  const lines = [`Codex 重置卡：${count} 张可用`];
+  if (!count) return { lines };
+  const complete = summary.detailsComplete === true || rows?.length === count;
+  const expiry = summary.nextExpiresAt ?? rows?.reduce((first, row) =>
+    row.expiresAt === null ? first : Math.min(first, row.expiresAt), Infinity);
+  if (Number.isFinite(expiry) && expiry * 1000 <= Date.now()) return null;
+  const date = new Date(expiry * 1000);
+  if (Number.isFinite(date.getTime())) {
+    const time = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Singapore', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    }).format(date);
+    lines.push(`${complete ? '最近到期' : '已知最早到期'}：${time}（新加坡时间）`);
+    return { lines, expiresAt: date.getTime() };
+  }
+  lines.push(complete ? '有效期：长期有效' : '最近到期：暂未获取');
+  return { lines };
 }
 function formatPrimaryRateLimits(response) {
   const snapshot = pickCodexSnapshot(response);
@@ -30,10 +48,11 @@ function formatPrimaryRateLimits(response) {
   const weekly = w => Number.isFinite(w.windowDurationMins) && w.windowDurationMins >= 10080 && w.windowDurationMins % 10080 === 0;
   const plan = String(snapshot?.planType ?? response?.planType ?? '').toLowerCase();
   const window = plan.startsWith('pro') ? windows.find(weekly) : windows.find(w=>w.windowDurationMins === 300) ?? (!plan ? windows.find(weekly) : null);
+  const resetCredits = formatResetCredits(response);
   const details = windows.map(w=>`${durationLabel(w.windowDurationMins)}：剩余 ${remainingPercent(w.usedPercent)}%${formatResetTime(w.resetsAt) ? `，${formatResetTime(w.resetsAt)} 重置` : ''}`);
   const percent = window ? remainingPercent(window.usedPercent) : null;
-  return {percent, windowLabel: window && weekly(window) ? '周' : '', tone:quotaTone(percent),
-    title:[window ? `当前显示：${durationLabel(window.windowDurationMins)}额度，剩余${percent}%` : '暂时无法读取 Codex 剩余用量',...details,...formatResetCredits(response)].join('\n')};
+  return {percent, resetCredits, windowLabel: window && weekly(window) ? '周' : '', tone:quotaTone(percent),
+    title:[window ? `当前显示：${durationLabel(window.windowDurationMins)}额度，剩余${percent}%` : '暂时无法读取 Codex 剩余用量',...details,...(resetCredits?.lines ?? [])].join('\n')};
 }
 
 const hasField = (value, key) => value != null && Object.hasOwn(value, key);
@@ -109,7 +128,7 @@ function formatGeminiQuota(source) {
   const weekly = windowValue('weekly', 'Gemini 周额度');
   const fiveHour = windowValue('fiveHour', 'Gemini 5h额度');
   if (weekly.percent === null && fiveHour.percent === null) return null;
-  return { weekly, fiveHour, fetchedAt: source.fetchedAt };
+  return { weekly, fiveHour, fetchedAt: source.fetchedAt, updatedLabel: formatResetTime(source.fetchedAt / 1000) };
 }
 function unavailableValue(current, title = '暂时无法读取 Codex 用量，正在自动重试') {
   const geminiQuota = current?.geminiQuota ? {
@@ -118,7 +137,7 @@ function unavailableValue(current, title = '暂时无法读取 Codex 用量，�
     fiveHour: { ...current.geminiQuota.fiveHour, percent: null, tone: 'muted', title: 'Gemini 5h额度：暂不可用' }
   } : null;
   const displayTitle = current?.mode === 'combined' ? `${title}\nGemini 周额度：暂不可用\nGemini 5h额度：暂不可用` : title;
-  return { ...current, percent: null, title: displayTitle, tone: 'muted', stale: true, geminiQuota,
+  return { ...current, percent: null, title: displayTitle, tone: 'muted', stale: true, geminiQuota, resetCredits: null,
     rings: current?.rings?.map(ring => ({ ...ring, percent: null, tone: 'muted', title: `${ring.label}：暂不可用` })) ?? null };
 }
 function formatRateLimits(response) {
@@ -148,7 +167,7 @@ function formatRateLimits(response) {
     ring('weekly', '周额度', w => Number.isFinite(w.windowDurationMins) && w.windowDurationMins >= 10080 && w.windowDurationMins % 10080 === 0)
   ];
   return { ...single, mode: 'dual', rings,
-    title: ['Plus 剩余额度', ...rings.map(r => r.title), ...formatResetCredits(response)].join('\n') };
+    title: ['Plus 剩余额度', ...rings.map(r => r.title), ...(single.resetCredits?.lines ?? [])].join('\n') };
 }
 
 class AppServerClient extends require('node:events').EventEmitter {
@@ -210,7 +229,7 @@ class AppServerClient extends require('node:events').EventEmitter {
 }
 
 function installUsageBadge() {
-  const VERSION = 50;
+  const VERSION = 51;
   const KEY = '__codexUsageBadge';
   if (window[KEY]?.version === VERSION) {
     window[KEY].place();
@@ -409,7 +428,7 @@ function installUsageBadge() {
     #codex-usage-badge .gemini-percent { text-align: end; }
     #codex-usage-tooltip {
       box-sizing: border-box; position: fixed; z-index: 2147483000;
-      max-width: min(300px, calc(100vw - 16px)); padding: 10px 12px;
+      max-width: min(340px, calc(100vw - 16px)); padding: 10px 12px;
       border: 1px solid color-mix(in srgb, currentColor 12%, transparent); border-radius: 10px;
       background: var(--color-surface-elevated-secondary, #f8f8f7);
       color: var(--color-text-primary, #303630);
@@ -436,7 +455,13 @@ function installUsageBadge() {
   let disposed = false;
   // A dead agent must not leave a healthy-looking quota indefinitely.
   function expireValue() {
-    if (disposed || value.stale || !Number.isFinite(value.updatedAt) || Date.now() - value.updatedAt < 150000) return;
+    if (disposed || value.stale) return;
+    const now = Date.now();
+    if (value.resetCredits?.expiresAt <= now) {
+      value.resetCredits = null;
+      if (footerSlot) render();
+    }
+    if (!Number.isFinite(value.updatedAt) || now - value.updatedAt < 150000) return;
     const geminiQuota = value.geminiQuota ? {
       ...value.geminiQuota, stale: true,
       weekly: { ...value.geminiQuota.weekly, percent: null, tone: 'muted', title: 'Gemini 周额度：暂不可用' },
@@ -547,7 +572,13 @@ function installUsageBadge() {
         row.setAttribute('aria-valuetext', title);
         titles.push(title);
       }
-      tooltip.textContent = titles.join('\n');
+      if (!value.stale && value.geminiQuota?.updatedLabel) {
+        titles.push('Gemini 更新：' + value.geminiQuota.updatedLabel);
+      }
+      const cards = !value.stale && value.resetCredits;
+      titles.push('', ...(cards?.lines ?? ['Codex 重置卡：暂不可用']));
+      const text = titles.join('\n');
+      if (tooltip.textContent !== text) tooltip.textContent = text;
       return;
     }
     const combined = value.mode === 'combined' && !!value.geminiQuota;
@@ -1267,8 +1298,14 @@ class RendererInjector {
         const existing=this.sessions.get(t.id), session=existing || new CdpSession(t);
         try{
           if(!existing)await session.connect();
-          await session.evaluate(buildBootstrapScript());
-          if(this.currentValue)await session.evaluate(`window.__codexUsageBadge?.update(${JSON.stringify(this.currentValue)})`);
+          // A renderer reload can keep the same target ID. Probe before resending the UI.
+          const ready = existing && await session.evaluate(
+            'window.__codexUsageBadge?.version === 51 && window.__codexProjectColors?.version === 5 && window.__codexThreadTokens?.version === 13'
+          );
+          if (!ready?.result?.value) {
+            await session.evaluate(buildBootstrapScript());
+            if (this.currentValue) await session.evaluate(`window.__codexUsageBadge?.update(${JSON.stringify(this.currentValue)})`);
+          }
           if(this.stopped){session.close();return;}
           this.sessions.set(t.id,session);
         }catch{session.close();this.sessions.delete(t.id);}
@@ -1476,7 +1513,7 @@ async function main() {
         current.on('rate-limits', data => {
           if (client !== current || stopped) return;
           try {
-            injector.update({ ...formatRateLimits(data), updatedAt: Date.now(), stale: false }).catch(() => {});
+            injector.update({ ...formatRateLimits(data), updatedAt: data.snapshotUpdatedAt ?? Date.now(), stale: false }).catch(() => {});
           } catch {
             injector.update(unavailableValue(injector.currentValue)).catch(() => {});
           }

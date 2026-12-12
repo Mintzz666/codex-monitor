@@ -10,12 +10,17 @@ settings:
   base:
     APP_BUNDLE_IDENTIFIER: com.example.codexmonitor
     APP_GROUP_IDENTIFIER: group.com.example.codexmonitor
-    CURRENT_PROJECT_VERSION: 66
+    CURRENT_PROJECT_VERSION: 67
     DEVELOPMENT_LANGUAGE: zh_CN
     ENABLE_HARDENED_RUNTIME: YES
-    MARKETING_VERSION: 1.6.4
+    MARKETING_VERSION: 1.7.0
     SWIFT_VERSION: 5.0
     WIDGET_BUNDLE_IDENTIFIER: com.example.codexmonitor.widget
+
+  configs:
+    Release:
+      DEAD_CODE_STRIPPING: YES
+      SWIFT_OPTIMIZATION_LEVEL: -Osize
 
 targets:
   CodexUsageCore:

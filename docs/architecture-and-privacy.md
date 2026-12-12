@@ -62,9 +62,13 @@ history available.
   no automatic ChatGPT or wildcard proxy bypass.
 - A refresh has a 45-second budget, divided between two attempts, and supports
   both stdio CLI argument forms. Transient errors can retry; authentication
-  failures are reported without repeated launches. Quota polling skips the
-  separate reset-credit detail request, with a compatibility fallback for older
-  CLIs. Optional token-activity failures do not discard a successful quota read.
+  failures are reported without repeated launches. The first quota read includes the reset credit
+  count. When credits are available, the same process can request expiry details
+  with up to four seconds of the remaining budget. Monitor reuses the summary
+  for up to five minutes while the account and count match and the earliest
+  expiry is still in the future. Only the count, earliest expiry and a
+  completeness flag enter the quota snapshot. Optional credit or token details
+  can be unavailable while the quota remains usable.
 - Successful background refreshes wait one minute between polls. Failed reads
   retry after 15, 30, then 60 seconds. Network recovery triggers a refresh, and
   the existing wake handler refreshes stale data. These hooks run inside the app.

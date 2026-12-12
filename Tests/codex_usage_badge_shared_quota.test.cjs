@@ -18,7 +18,7 @@ const {
   installSharedQuotaAdapter
 } = require('../Resources/CodexUsageBadge/shared-quota.cjs');
 
-const PINNED_AGENT_SHA256 = '431b9d6c936970c317a49b3b9fc67417b59e4537a3a98631eb3a8af07a3f1564';
+const PINNED_AGENT_SHA256 = '15d6ef66ddea7b6254990e2548e52f045a6d4015188a00138ceb695f87d74083';
 const FUNCTION_SHA256 = {
   installProjectColors: '317b03ec71c69152a483a74339261bc3af5862e347cedda2e302add33d111506',
   installThreadTokens: '8e2418e4906e9b8ab1b7163f03dc2d0312140237da16125a8c3f0ddcbd8409a7',

@@ -257,6 +257,7 @@ function validatePayload(text, identity, nowMilliseconds = Date.now()) {
   if (rawAccountIds.some(value => typeof value !== 'string' || value.trim() !== identity.accountId)) return null;
 
   const validated = stripPrivateIdentityFields(response);
+  validated.snapshotUpdatedAt = updatedAtUnixSeconds * 1000;
   delete validated.geminiQuota;
   const geminiQuota = validateGeminiQuota(snapshot.geminiQuota, nowMilliseconds);
   if (geminiQuota) validated.geminiQuota = geminiQuota;

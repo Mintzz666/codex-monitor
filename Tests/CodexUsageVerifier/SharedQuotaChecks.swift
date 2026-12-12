@@ -9,6 +9,7 @@ enum SharedQuotaChecks {
     try checkCredentialIdentityLoading()
     try checkLegacySnapshotDecoding()
     try await checkQuotaMetadataAndSanitization()
+    try await checkResetCreditDetails()
     try await checkAccountMismatchIsRejected()
     try await checkAccountChangeRetriesWithFreshIdentity(initialAccount: "first-account")
     try await checkAccountChangeRetriesWithFreshIdentity(initialAccount: nil)
@@ -188,6 +189,113 @@ enum SharedQuotaChecks {
       encoded.count <= LocalUsageSnapshotBridgeConfiguration.maximumPayloadSize,
       "共享 metadata 快照处于 64 KiB loopback payload 预算内"
     )
+  }
+
+  private static func checkResetCreditDetails() async throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let auth = root.appendingPathComponent("auth.json")
+    try writeAuth(accountID: "verified", to: auth)
+    let previousHome = try setCodexHome(root.path)
+    defer { restoreCodexHome(previousHome) }
+
+    let log = root.appendingPathComponent("detail-requests")
+    let summary = #"""
+      {
+        "id": 2,
+        "result": {
+          "accountId": "verified",
+          "rateLimits": {
+            "limitId": "codex",
+            "primary": {
+              "usedPercent": 12.5,
+              "windowDurationMins": 10080
+            }
+          },
+          "rateLimitResetCredits": {
+            "availableCount": 2,
+            "credits": null
+          }
+        }
+      }
+      """#.replacingOccurrences(of: "\n", with: "")
+    let details = #"""
+      {
+        "id": 4,
+        "result": {
+          "accountId": "verified",
+          "rateLimitResetCredits": {
+            "availableCount": 2,
+            "credits": [
+              {
+                "id": "private-row",
+                "resetType": "codexRateLimits",
+                "status": "available",
+                "expiresAt": 2208988800
+              },
+              {
+                "resetType": "codexRateLimits",
+                "status": "redeemed",
+                "expiresAt": 2082758400
+              },
+              {
+                "resetType": "codexRateLimits",
+                "status": "available",
+                "expiresAt": 2145916800
+              }
+            ]
+          }
+        }
+      }
+      """#.replacingOccurrences(of: "\n", with: "")
+    func fixture(_ reply: String) throws -> URL {
+      let body = #"""
+        while IFS= read -r line; do
+          case "$line" in
+            *'"method":"initialize"'*) printf '%s\n' '{"id":0,"result":{}}' ;;
+            *'"method":"account/read"'*) printf '%s\n' '{"id":1,"result":{"account":{"type":"chatgpt","planType":"pro"}}}' ;;
+            *'"id":2'*) printf '%s\n' '\#(summary)' ;;
+            *'"id":3'*) printf '%s\n' '{"id":3,"result":{}}' ;;
+            *'"id":4'*)
+              echo requested >> \#(shellQuote(log.path))
+              printf '%s\n' '\#(reply)'
+              ;;
+          esac
+        done
+        """#
+      return try makeQuotaExecutable(in: root, body: body)
+    }
+    let client = CodexAppServerClient(executableURL: try fixture(details), timeout: 3)
+    for _ in 0..<2 {
+      let snapshot = try await client.fetchUsage()
+      let json = snapshot.rateLimitsJSON ?? ""
+      let quota = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+      let cards = quota?["rateLimitResetCredits"] as? [String: Any]
+      try check(
+        cards?["availableCount"] as? Int == 2
+          && cards?["nextExpiresAt"] as? Int == 2_145_916_800
+          && cards?["detailsComplete"] as? Bool == true
+          && cards?["credits"] == nil && !json.contains("private-row"),
+        "同账号重置卡只共享张数和最近有效到期信息，过滤已使用卡及私有 ID"
+      )
+    }
+    let requests = try String(contentsOf: log, encoding: .utf8)
+    try check(requests == "requested\n", "相同账号和张数复用有效期缓存")
+    for reply in [
+      details.replacingOccurrences(of: "verified", with: "another"),
+      #"{"id":4,"error":{"code":-32603,"message":"unavailable"}}"#,
+      "",
+    ] {
+      let fallback = try await CodexAppServerClient(
+        executableURL: try fixture(reply), timeout: 2
+      ).fetchUsage()
+      let quota = fallback.rateLimitsJSON ?? ""
+      try check(
+        fallback.usedPercent == 12.5 && quota.contains("availableCount")
+          && !quota.contains("nextExpiresAt"),
+        "明细账号不符、读取失败或超时仍保留主额度和已核验的卡数"
+      )
+    }
   }
 
   private static func checkAccountMismatchIsRejected() async throws {

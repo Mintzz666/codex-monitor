@@ -5,6 +5,7 @@ import SystemConfiguration
 public actor CodexAppServerClient {
   private let explicitExecutableURL: URL?
   private let timeout: TimeInterval
+  private var creditCache: ResetCreditCache?
 
   public init(executableURL: URL? = nil, timeout: TimeInterval = 45) {
     explicitExecutableURL = executableURL
@@ -25,6 +26,10 @@ public actor CodexAppServerClient {
         break
       }
       let credentialIdentity = CredentialIdentity.current()
+      if creditCache?.identity != credentialIdentity || creditCache?.isFresh != true {
+        creditCache = nil
+      }
+      let cachedCount = creditCache?.summary.count
 
       // Reserve time for the next attempt instead of letting the first slow
       // connection consume the entire refresh deadline.
@@ -34,7 +39,8 @@ public actor CodexAppServerClient {
           try CodexAppServerProbe(
             executableURL: executableURL,
             arguments: configuration.arguments,
-            environment: configuration.environment
+            environment: configuration.environment,
+            cachedCreditCount: cachedCount
           ).run(timeout: attemptTimeout)
         }.value
 
@@ -94,13 +100,30 @@ public actor CodexAppServerClient {
       throw CodexAppServerClientError.missingResult("account/rateLimits/read")
     }
 
-    let rawQuotaResult = responses[2].flatMap(parseRawQuotaResult)
+    var rawQuotaResult = parseRawQuotaResult(from: rateLimitsData)
     if let credentialIdentity, let rawQuotaResult {
       let accountIDValues = rawQuotaResult.accountIDValues
       if accountIDValues.compactMap({ $0 }).contains(where: {
         !credentialIdentity.matchesQuotaAccountID($0)
       }) {
         throw CredentialIdentityError.accountChanged
+      }
+    }
+    if let credentialIdentity, rawQuotaResult?.matches(credentialIdentity) == true {
+      let count = rawQuotaResult?.credits?.count
+      if creditCache?.identity != credentialIdentity || creditCache?.summary.count != count {
+        creditCache = nil
+      }
+      let details = responses[4].flatMap(parseRawQuotaResult)
+      if let details, details.matches(credentialIdentity), details.credits?.count == count,
+        details.credits?.hasDetails == true
+      {
+        rawQuotaResult?.credits = details.credits
+      }
+      if let summary = rawQuotaResult?.credits, summary.hasDetails {
+        creditCache = ResetCreditCache(identity: credentialIdentity, summary: summary)
+      } else if let creditCache, creditCache.isFresh {
+        rawQuotaResult?.credits = creditCache.summary
       }
     }
 
@@ -147,12 +170,7 @@ public actor CodexAppServerClient {
 
     if let credentialIdentity {
       if let rawQuotaResult,
-        rawQuotaResult.accountIDFieldCount > 0,
-        rawQuotaResult.accountIDValues.count == rawQuotaResult.accountIDFieldCount,
-        rawQuotaResult.accountIDValues.allSatisfy({ $0 != nil }),
-        rawQuotaResult.accountIDValues.allSatisfy({
-          $0.map(credentialIdentity.matchesQuotaAccountID) ?? false
-        }),
+        rawQuotaResult.matches(credentialIdentity),
         let sanitizedJSON = rawQuotaResult.sanitizedJSON
       {
         snapshot = snapshot.attaching(
@@ -168,10 +186,73 @@ public actor CodexAppServerClient {
   }
 }
 
+private struct ResetCreditCache: Sendable {
+  let identity: CredentialIdentity
+  let summary: ResetCreditSummary
+  let fetchedAt = Date()
+
+  var isFresh: Bool {
+    let now = Date()
+    return (0..<300).contains(now.timeIntervalSince(fetchedAt))
+      && (summary.nextExpiry.map { $0 > now.timeIntervalSince1970 } ?? true)
+  }
+}
+
+// The server can cap the list. Its count is authoritative even for a partial list.
+private struct ResetCreditSummary: Sendable {
+  let count: Int
+  let nextExpiry: TimeInterval?
+  let complete: Bool
+  var hasDetails: Bool { nextExpiry != nil || complete }
+
+  init?(_ raw: Any?) {
+    guard let data = raw as? [String: Any], let count = data["availableCount"] as? Int,
+      count >= 0
+    else { return nil }
+    self.count = count
+    let now = Date().timeIntervalSince1970
+    var earliest: TimeInterval?
+    var known = 0
+    for row in data["credits"] as? [[String: Any]] ?? [] {
+      guard row["status"] as? String == "available",
+        row["resetType"] as? String == "codexRateLimits"
+      else { continue }
+      if row["expiresAt"] is NSNull {
+        known += 1
+      } else if let expiry = row["expiresAt"] as? TimeInterval, expiry > now {
+        known += 1
+        earliest = min(earliest ?? expiry, expiry)
+      }
+    }
+    nextExpiry = count > 0 ? earliest : nil
+    complete = known == count
+  }
+
+  var sharedValue: [String: Any] {
+    var result: [String: Any] = ["availableCount": count, "detailsComplete": complete]
+    result["nextExpiresAt"] = nextExpiry
+    return result
+  }
+}
+
 private struct RawQuotaResult {
-  let accountIDFieldCount: Int
   let accountIDValues: [String?]
-  let sanitizedJSON: String?
+  let quota: [String: Any]
+  var credits: ResetCreditSummary?
+
+  func matches(_ identity: CredentialIdentity) -> Bool {
+    !accountIDValues.isEmpty && accountIDValues.allSatisfy {
+      $0.map(identity.matchesQuotaAccountID) ?? false
+    }
+  }
+
+  var sanitizedJSON: String? {
+    var result = quota
+    result["rateLimitResetCredits"] = credits?.sharedValue
+    guard let data = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+    else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
 }
 
 private func parseRawQuotaResult(from responseData: Data) -> RawQuotaResult? {
@@ -189,17 +270,11 @@ private func parseRawQuotaResult(from responseData: Data) -> RawQuotaResult? {
   for key in accountIDKeys {
     result.removeValue(forKey: key)
   }
-  guard let sanitizedData = try? JSONSerialization.data(
-    withJSONObject: result,
-    options: [.sortedKeys]
-  ), let sanitizedJSON = String(data: sanitizedData, encoding: .utf8) else {
-    return nil
-  }
-
+  let summary = ResetCreditSummary(result.removeValue(forKey: "rateLimitResetCredits"))
   return RawQuotaResult(
-    accountIDFieldCount: accountIDKeys.count,
     accountIDValues: accountIDValues,
-    sanitizedJSON: sanitizedJSON
+    quota: result,
+    credits: summary
   )
 }
 
@@ -365,6 +440,7 @@ private struct CodexAppServerProbe: Sendable {
   let executableURL: URL
   let arguments: [String]
   let environment: [String: String]
+  let cachedCreditCount: Int?
 
   func run(timeout: TimeInterval) throws -> [Int: Data] {
     let process = Process()
@@ -416,6 +492,7 @@ private struct CodexAppServerProbe: Sendable {
     var didSendInitialized = false
     var didSendAccountDataRequests = false
     var rateLimitsReceivedAt: TimeInterval?
+    var waitingForCredits = false
     var didRetryRateLimitParameters = false
 
     while ProcessInfo.processInfo.systemUptime < deadline {
@@ -468,8 +545,7 @@ private struct CodexAppServerProbe: Sendable {
           throw CodexAppServerClientError.notSignedIn
         }
         write(
-          // Quota polling does not display reset-credit details. Avoid the
-          // separate upstream lookup (and its independent timeout).
+          // Get the quota and count first. Card details are optional and bounded.
           "{\"method\":\"account/rateLimits/read\",\"id\":2,\"params\":{\"excludeResetCreditDetails\":true}}\n"
             + "{\"method\":\"account/usage/read\",\"id\":3}\n",
           to: inputHandle
@@ -490,16 +566,20 @@ private struct CodexAppServerProbe: Sendable {
           }
         } else if rateLimitsReceivedAt == nil {
           rateLimitsReceivedAt = ProcessInfo.processInfo.systemUptime
+          if let credits = parseRawQuotaResult(from: data)?.credits,
+            credits.count > 0, !credits.hasDetails, credits.count != cachedCreditCount
+          {
+            waitingForCredits = true
+            write("{\"method\":\"account/rateLimits/read\",\"id\":4}\n", to: inputHandle)
+          }
         }
       }
 
-      if responses[1] != nil, responses[2] != nil {
-        if responses[3] != nil {
-          return responses
-        }
-        if let rateLimitsReceivedAt,
-          ProcessInfo.processInfo.systemUptime - rateLimitsReceivedAt >= 2
-        {
+      if let rateLimitsReceivedAt {
+        let elapsed = ProcessInfo.processInfo.systemUptime - rateLimitsReceivedAt
+        let tokenReady = responses[3] != nil || elapsed >= 2
+        let creditsReady = !waitingForCredits || responses[4] != nil || elapsed >= 4
+        if tokenReady && creditsReady {
           return responses
         }
       }
@@ -554,7 +634,7 @@ private struct CodexAppServerProbe: Sendable {
       if header.id == 0, let error = header.error {
         throw error
       }
-      if let id = header.id, (0...3).contains(id) {
+      if let id = header.id, (0...4).contains(id) {
         responses[id] = line
       }
     }
