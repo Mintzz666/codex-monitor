@@ -54,7 +54,7 @@ FORBIDDEN_NAMES = {
 }
 FORBIDDEN_PATTERNS = {
     "absolute macOS user path": re.compile(rb"/Users/[A-Za-z0-9._-]+/"),
-    "private workspace path": re.compile(rb"/opt/workspace"),
+    "private workspace path": re.compile(rb"/opt[/]workspace"),
     "OpenAI-style secret": re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b"),
     "GitHub token": re.compile(rb"\bgh[opusr]_[A-Za-z0-9]{16,}\b"),
     "private key": re.compile(rb"BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY"),
@@ -62,8 +62,10 @@ FORBIDDEN_PATTERNS = {
     "personal bundle marker": re.compile(
         rb"(?:com|group\.com)\.mintzz", re.IGNORECASE
     ),
-    "personal email marker": re.compile(rb"baishuidream@gmail\.com", re.IGNORECASE),
-    "chat attachment path": re.compile(rb"(?:wxid_|xwechat_files)"),
+    "personal email marker": re.compile(rb"[\w.+-]+@(?:gmail|icloud|outlook|qq|163)\.com\b", re.I),
+    "Supabase secret": re.compile(rb"sb_secret_[a-zA-Z0-9_-]{20,}"),
+    "GitHub fine-grained token": re.compile(rb"github_pat_[a-zA-Z0-9_]{30,}"),
+    "chat attachment path": re.compile(rb"(?:wxid[_]|xwechat[_]files)"),
     "hard-coded Apple Team ID": re.compile(
         rb"DEVELOPMENT_TEAM\s*=\s*[A-Z0-9]{10}"
     ),
@@ -72,12 +74,11 @@ FORBIDDEN_PATTERNS = {
 
 def iter_public_files() -> list[Path]:
     files: list[Path] = []
-    this_script = Path(__file__).resolve()
     for directory, directories, names in os.walk(ROOT):
         directories[:] = [name for name in directories if name not in IGNORED_PARTS]
         for name in names:
             path = Path(directory) / name
-            if name not in IGNORED_PARTS and path.is_file() and path.resolve() != this_script:
+            if name not in IGNORED_PARTS and path.is_file():
                 files.append(path)
     return files
 

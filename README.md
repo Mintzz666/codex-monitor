@@ -29,6 +29,10 @@ one place. No separate Badge installation is required.
 <p align="center"><img src="docs/images/usage-popover-en.png" width="344" alt="Codex Monitor English menu preview with example usage values" /></p>
 <p align="center"><sub>Preview with example usage values. The app supports English and Simplified Chinese.</sub></p>
 
+## Changes in 1.7.1
+
+Monitor now survives an early pipe closure during quota refresh. [Release notes](docs/release-notes/v1.7.1.md)
+
 ## Changes in 1.7.0
 
 Hover over either Gemini quota bar to see your available Codex reset cards and the earliest expiry in Singapore time. The blue bar shows five-hour quota and the green bar shows weekly quota.

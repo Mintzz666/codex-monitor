@@ -9,11 +9,38 @@ enum NetworkChecks {
     try checkDisabledAndInvalidSystemProxies()
     try checkSOCKSOnlyProxy()
 
+    try await checkClosedServerPipes()
     try await checkTimeoutIsSharedAcrossAttempts()
     try await checkTransientRPCErrorRetries()
     try await checkNotSignedInDoesNotRetry()
     try await checkMissingOptionalUsageDoesNotDelayQuota()
     try await checkInvalidParamsFallsBackInSameProcess()
+  }
+
+  private static func checkClosedServerPipes() async throws {
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = try makeExecutable(
+      named: "closed-pipes", in: directory,
+      body: """
+        IFS= read -r line
+        exec 0<&-
+        printf '%s\\n' '{"id":0,"result":{}}'
+        exec 1>&-
+        exec /bin/sleep 8
+        """
+    )
+    let start = ProcessInfo.processInfo.systemUptime
+    var failed = false
+    do {
+      _ = try await CodexAppServerClient(executableURL: executable, timeout: 5).fetchUsage()
+    } catch {
+      failed = true
+    }
+    try expect(
+      failed && ProcessInfo.processInfo.systemUptime - start < 3,
+      "子进程关闭管道后 Monitor 仍存活并及时结束刷新"
+    )
   }
 
   private static func checkSystemHTTPAndHTTPSProxies() throws {

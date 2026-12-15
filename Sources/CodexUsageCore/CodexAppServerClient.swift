@@ -469,6 +469,12 @@ private struct CodexAppServerProbe: Sendable {
       stop(process)
     }
 
+    // A helper can close stdin before its last response reaches us. Keep
+    // EPIPE local to this descriptor without changing process-wide signals.
+    guard fcntl(inputHandle.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+      throw CodexAppServerClientError.invalidProtocol
+    }
+
     write(
       "{\"method\":\"initialize\",\"id\":0,\"params\":{\"clientInfo\":{\"name\":\"codex-monitor\",\"title\":\"Codex Monitor\",\"version\":\"0.1.0\"}}}\n",
       to: inputHandle
@@ -520,6 +526,10 @@ private struct CodexAppServerProbe: Sendable {
         if byteCount > 0 {
           buffer.append(contentsOf: bytes.prefix(byteCount))
           try consumeLines(from: &buffer, into: &responses)
+        } else if byteCount == 0 {
+          // EOF is permanent even if the child is still running.
+          if responses[1] != nil, responses[2] != nil { return responses }
+          throw CodexAppServerClientError.invalidProtocol
         } else if byteCount < 0, errno != EAGAIN, errno != EWOULDBLOCK,
           errno != EINTR
         {
