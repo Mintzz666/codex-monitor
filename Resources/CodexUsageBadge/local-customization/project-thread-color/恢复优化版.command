@@ -4,7 +4,7 @@ support="$HOME/Library/Application Support/CodexUsageBadge"
 custom="$support/local-customization/project-thread-color"
 optimized="$custom/agent-folder-color.cjs"
 active="$support/agent.cjs"
-expected="15d6ef66ddea7b6254990e2548e52f045a6d4015188a00138ceb695f87d74083"
+expected="fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf"
 if [[ ! -f "$optimized" ]]; then
   print -u2 "找不到已记录的优化构建：$optimized"
   exit 1

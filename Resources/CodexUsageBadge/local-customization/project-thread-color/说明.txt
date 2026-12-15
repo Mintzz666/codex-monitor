@@ -1,7 +1,7 @@
 Codex Usage Badge 本机优化构建
 
 当前标准构建：mintzz-gemini-quota（上游 v0.9.1）
-SHA-256：15d6ef66ddea7b6254990e2548e52f045a6d4015188a00138ceb695f87d74083
+SHA-256：fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf
 版本记录核验日期：2026-12-12
 详细版本记录：当前优化版记录.json
 

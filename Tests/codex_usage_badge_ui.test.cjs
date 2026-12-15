@@ -132,8 +132,11 @@ function createBadgeDocument(height = 270) {
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
     querySelectorAll(selector) {
       const matches = element => {
-        if (selector === '.h-toolbar.px-row-x > .items-center.gap-1.pe-row-x') {
-          return element.className === 'items-center gap-1 pe-row-x' && element.parentElement?.className === 'h-toolbar px-row-x';
+        if (selector === '.h-toolbar.px-row-x > .items-center.gap-1:is(.pe-row-x, :last-child:has(button))') {
+          return element.parentElement?.className === 'h-toolbar px-row-x' &&
+            (element.className === 'items-center gap-1 pe-row-x' ||
+              (element.className === 'items-center gap-1' && !element.nextElementSibling &&
+                element.children.some(child => child.tagName === 'BUTTON')));
         }
         if (selector.startsWith('.')) return element.className.split(/\s+/).includes(selector.slice(1));
         if (selector.startsWith('#')) return element.id === selector.slice(1);
@@ -301,6 +304,31 @@ test('combined pill keeps footer placement and accessibility, then clears stale 
   assert.equal(runtime.badge.querySelector('.usage-secondary').querySelector('.usage-number').textContent, '73%');
   assert.equal(runtime.badge.getAttribute('aria-label'), 'Codex 剩余用量');
   api.destroy();
+});
+
+test('Skydive footer preserves both native buttons and only mounts once', () => {
+  const { document, window, badge } = createBadgeRuntime();
+  const api = window.__codexUsageBadge;
+  const toolbar = document.createElement('div');
+  toolbar.className = 'h-toolbar px-row-x';
+  toolbar.getBoundingClientRect = () => ({ width: 284, height: 46 });
+  const account = document.createElement('button');
+  const slot = document.createElement('div');
+  slot.className = 'items-center gap-1';
+  toolbar.append(account, slot);
+  document.body.append(toolbar);
+  api.place();
+  assert.equal(slot.children.length, 0);
+  const ring = document.createElement('button');
+  const skydive = document.createElement('button');
+  slot.append(ring, skydive);
+  api.place();
+  api.place();
+  assert.deepEqual(toolbar.children, [account, slot]);
+  assert.deepEqual(slot.children, [badge, ring, skydive]);
+  assert.equal(api.status().placed, true);
+  api.destroy();
+  assert.deepEqual(slot.children, [ring, skydive]);
 });
 
 test('expanded footer shows reset cards on hover, drops stale details and survives remounts', async () => {

@@ -1,10 +1,10 @@
 {
-  "recorded_at": "2026-12-12",
+  "recorded_at": "2026-12-15",
   "product": "Codex Usage Badge",
   "upstream_release": "0.9.1",
   "build_id": "mintzz-gemini-quota",
   "canonical_file": "agent-folder-color.cjs",
-  "sha256": "15d6ef66ddea7b6254990e2548e52f045a6d4015188a00138ceb695f87d74083",
+  "sha256": "fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf",
   "active_file": "../agent.cjs",
   "features": [
     "Conversation markers inherit the exact containing project-folder color in ChatGPT and Codex views.",
@@ -12,7 +12,7 @@
     "Five Token-usage shades remain visible across light and dark themes.",
     "ChatGPT Work conversation markers stay inline and keep their identity through title updates.",
     "The Gemini tooltip includes the Codex reset credit count and the earliest reported expiry in Singapore time.",
-    "The expanded sidebar shows Gemini five-hour and weekly quota bars beside the native Codex control."
+    "The expanded sidebar shows short blue and lavender Gemini bars beside the native Codex and Skydive controls."
   ],
   "default_restore_command": "恢复优化版.command",
   "manual_launch_command": "启动ChatGPT并加载外观.command",

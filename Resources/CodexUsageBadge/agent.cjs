@@ -229,7 +229,7 @@ class AppServerClient extends require('node:events').EventEmitter {
 }
 
 function installUsageBadge() {
-  const VERSION = 51;
+  const VERSION = 52;
   const KEY = '__codexUsageBadge';
   if (window[KEY]?.version === VERSION) {
     window[KEY].place();
@@ -415,16 +415,16 @@ function installUsageBadge() {
     }
     #codex-usage-badge .gemini-spark {
       grid-row: span 2; width: 16px; height: 16px;
-      background: conic-gradient(from 0deg, #4285f4, #d85068 25%, #fbbc04 50%, #34a853 75%, #4285f4);
+      background: linear-gradient(115deg, #b78af7 8%, #776bfa 45%, #3988ff 80%);
       mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 0Q13 10.8 24 12Q13 13.2 12 24Q10.8 13.2 0 12Q10.8 10.8 12 0Z'/%3E%3C/svg%3E") center/contain no-repeat;
     }
     #codex-usage-badge .gemini-footer-row {
-      display: grid; grid-template-columns: 1.5em clamp(24px, 16cqw, 55px) 4ch;
+      display: grid; grid-template-columns: 1.5em clamp(22px, 14.4cqw, 49px) 4ch;
       column-gap: 3px; align-items: center;
     }
-    #codex-usage-badge .gemini-bar { height: 4px; background: color-mix(in srgb, currentColor 13%, transparent); border-radius: 4px; overflow: hidden; }
-    #codex-usage-badge .gemini-fill { display: block; height: 100%; border-radius: inherit; background: #73a9ee; }
-    #codex-usage-badge [data-window="weekly"] .gemini-fill { background: #7bc889; }
+    #codex-usage-badge .gemini-bar { height: 4px; background: color-mix(in srgb, currentColor 10%, transparent); border-radius: 4px; overflow: hidden; }
+    #codex-usage-badge .gemini-fill { display: block; height: 100%; border-radius: inherit; background: #7babfa; }
+    #codex-usage-badge [data-window="weekly"] .gemini-fill { background: #c09af0; }
     #codex-usage-badge .gemini-percent { text-align: end; }
     #codex-usage-tooltip {
       box-sizing: border-box; position: fixed; z-index: 2147483000;
@@ -612,9 +612,9 @@ function installUsageBadge() {
     if (disposed || !document.body) return;
     if (!style.isConnected) (document.head ?? document.documentElement).appendChild(style);
     if (!tooltip.isConnected) document.body.appendChild(tooltip);
-    // Expanded account footer: the trailing flex slot owns the native quota control.
+    // Skydive shares the trailing controls with Codex and drops the old padding class.
     // Insert a sibling so its button keeps its original focus and click targets.
-    const slot = [...document.querySelectorAll('.h-toolbar.px-row-x > .items-center.gap-1.pe-row-x')]
+    const slot = [...document.querySelectorAll('.h-toolbar.px-row-x > .items-center.gap-1:is(.pe-row-x, :last-child:has(button))')]
       .find(el => visible(el.parentElement) && el.parentElement.getBoundingClientRect().width >= 185);
     if (slot) {
       if (footerSlot !== slot) {
@@ -1300,7 +1300,7 @@ class RendererInjector {
           if(!existing)await session.connect();
           // A renderer reload can keep the same target ID. Probe before resending the UI.
           const ready = existing && await session.evaluate(
-            'window.__codexUsageBadge?.version === 51 && window.__codexProjectColors?.version === 5 && window.__codexThreadTokens?.version === 13'
+            'window.__codexUsageBadge?.version === 52 && window.__codexProjectColors?.version === 5 && window.__codexThreadTokens?.version === 13'
           );
           if (!ready?.result?.value) {
             await session.evaluate(buildBootstrapScript());
