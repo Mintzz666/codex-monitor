@@ -29,28 +29,42 @@ struct BadgeHealthReport: Decodable {
   let threadTokensVersion: Int?
   let errors: [String]?
   let operationSucceeded: Bool?
-  let operationMessage: String?
   let backupPath: String?
   let error: String?
 }
 
 @MainActor
 final class BadgeIntegrationViewModel: ObservableObject {
+  enum Action: String, Sendable {
+    case check = "health"
+    case repair = "install"
+  }
+
+  struct RepairReceipt {
+    let completedAt: Date
+    let backupPath: String?
+  }
+
   @Published private(set) var report: BadgeHealthReport?
-  @Published private(set) var isWorking = false
+  @Published private(set) var currentAction: Action?
+  @Published private(set) var lastCheckAt: Date?
+  @Published private(set) var lastRepair: RepairReceipt?
   @Published private(set) var lastCommandError: String?
-  private var lastCheckAt: Date?
+
+  private var lastAttemptAt: Date?
+
+  var isWorking: Bool { currentAction != nil }
 
   func refresh(force: Bool = false) {
     let cacheDuration: TimeInterval = isHealthy ? 30 : 5
-    if !force, let lastCheckAt, Date().timeIntervalSince(lastCheckAt) < cacheDuration {
+    if !force, let lastAttemptAt, Date().timeIntervalSince(lastAttemptAt) < cacheDuration {
       return
     }
-    run(action: "health")
+    run(action: .check)
   }
 
   func installOrRepair() {
-    run(action: "install")
+    run(action: .repair)
   }
 
   func summary(for language: AppLanguage) -> String {
@@ -78,9 +92,9 @@ final class BadgeIntegrationViewModel: ObservableObject {
 
   var isHealthy: Bool { lastCommandError == nil && report?.overall == "healthy" }
 
-  private func run(action: String) {
+  private func run(action: Action) {
     guard !isWorking else { return }
-    lastCheckAt = Date()
+    lastAttemptAt = Date()
     guard
       let scriptURL = Bundle.main.resourceURL?
         .appendingPathComponent("CodexUsageBadge", isDirectory: true)
@@ -95,26 +109,36 @@ final class BadgeIntegrationViewModel: ObservableObject {
       return
     }
 
-    isWorking = true
+    currentAction = action
     lastCommandError = nil
     Task { [weak self] in
       let output = await Task.detached(priority: .utility) {
         Self.execute(node: nodeURL, script: scriptURL, action: action)
       }.value
       guard let self else { return }
-      self.isWorking = false
+      defer {
+        self.currentAction = nil
+        self.lastAttemptAt = Date()
+      }
       guard let report = try? JSONDecoder().decode(BadgeHealthReport.self, from: output.stdout)
       else {
         self.lastCommandError = output.error ?? "The appearance helper returned an invalid status."
         return
       }
-      self.report = report
-      self.lastCheckAt = Date()
-      if output.status != 0 || report.operationSucceeded == false {
+      guard output.status == 0,
+        report.monitor != nil,
+        report.operationSucceeded != false,
+        action != .repair || report.operationSucceeded == true
+      else {
         self.lastCommandError =
-          report.error ?? output.error ?? "The requested operation did not finish."
-      } else {
-        self.lastCommandError = nil
+          output.error ?? report.error ?? "The requested operation did not finish."
+        return
+      }
+      let completedAt = Date()
+      self.report = report
+      self.lastCheckAt = completedAt
+      if action == .repair {
+        self.lastRepair = RepairReceipt(completedAt: completedAt, backupPath: report.backupPath)
       }
     }
   }
@@ -131,14 +155,14 @@ final class BadgeIntegrationViewModel: ObservableObject {
   private nonisolated static func execute(
     node: URL,
     script: URL,
-    action: String
+    action: Action
   ) -> CommandOutput {
     let process = Process()
     let output = Pipe()
     process.executableURL = node
-    process.arguments = [script.path, action]
+    process.arguments = [script.path, action.rawValue]
     process.standardOutput = output
-    process.standardError = output
+    process.standardError = FileHandle.nullDevice
     process.environment = ProcessInfo.processInfo.environment.merging([
       "CODEX_BADGE_APP": "/Applications/ChatGPT.app",
       "CODEX_MONITOR_HEALTH_CALLER": "running-app",
@@ -150,13 +174,16 @@ final class BadgeIntegrationViewModel: ObservableObject {
         if process.isRunning { process.terminate() }
       }
       DispatchQueue.global(qos: .utility).asyncAfter(
-        deadline: .now() + (action == "install" ? 60 : 25),
+        deadline: .now() + (action == .repair ? 60 : 25),
         execute: deadline
       )
       defer { deadline.cancel() }
       let data = output.fileHandleForReading.readDataToEndOfFile()
       process.waitUntilExit()
-      return CommandOutput(stdout: data, status: process.terminationStatus, error: nil)
+      let error =
+        process.terminationReason == .uncaughtSignal
+        ? "The appearance helper stopped before it returned a status." : nil
+      return CommandOutput(stdout: data, status: process.terminationStatus, error: error)
     } catch {
       return CommandOutput(stdout: Data(), status: -1, error: error.localizedDescription)
     }
@@ -225,39 +252,17 @@ struct BadgeIntegrationSettingsView: View {
         good: model.report?.cdpReachable == true && (model.report?.injectedWindowCount ?? 0) > 0
       )
 
-      if model.report?.cdpReachable == false || model.report?.mainWindowCount == 0 {
-        Text(
-          isChinese
-            ? "正在使用的窗口会跳过自动重开。若仍未连接，请完全退出 ChatGPT（⌘Q），再从原图标重新打开，无需重新安装。"
-            : "Windows already in use are skipped. If disconnected, quit ChatGPT with ⌘Q and reopen it from its usual icon. No reinstall is needed."
-        )
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-      }
-
-      if let lastCommandError = model.lastCommandError {
-        Text(lastCommandError)
-          .font(.callout)
-          .foregroundStyle(.red)
-          .fixedSize(horizontal: false, vertical: true)
-      } else if let operationMessage = model.report?.operationMessage {
-        Text(operationMessage)
+      if let connectionHint {
+        Text(connectionHint)
           .font(.callout)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
 
+      operationStatus
+
       HStack {
-        if let backupPath = model.report?.backupPath {
-          Text(isChinese ? "已保存回退副本：\(backupPath)" : "Rollback copy saved: \(backupPath)")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-        }
         Spacer()
-        if model.isWorking { ProgressView().controlSize(.small) }
         Button(isChinese ? "立即检查" : "Check now") {
           model.refresh(force: true)
         }
@@ -271,6 +276,66 @@ struct BadgeIntegrationSettingsView: View {
     .padding(22)
     .frame(minWidth: 480, idealWidth: 520, minHeight: 310)
     .task { model.refresh() }
+  }
+
+  private var operationStatus: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      if let action = model.currentAction {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          switch action {
+          case .check:
+            Text(isChinese ? "正在检查连接…" : "Checking connection…")
+          case .repair:
+            Text(
+              isChinese
+                ? "正在修复外观组件并重启后台服务…"
+                : "Repairing the appearance components and restarting their services…")
+          }
+        }
+      } else if let error = model.lastCommandError {
+        Text(error)
+          .foregroundStyle(.red)
+          .fixedSize(horizontal: false, vertical: true)
+      } else if let checkedAt = model.lastCheckAt {
+        Text(
+          isChinese ? "检查完成 · \(timeText(checkedAt))" : "Check completed · \(timeText(checkedAt))")
+      }
+
+      if let receipt = model.lastRepair, model.currentAction == nil {
+        Text(
+          isChinese
+            ? "上次成功修复 · \(timeText(receipt.completedAt))"
+            : "Last successful repair · \(timeText(receipt.completedAt))")
+        if let backupPath = receipt.backupPath {
+          Text(isChinese ? "回退副本 \(backupPath)" : "Rollback copy \(backupPath)")
+            .font(.caption2)
+            .textSelection(.enabled)
+        }
+      }
+    }
+    .font(.callout)
+    .foregroundStyle(.secondary)
+    .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
+  }
+
+  private func timeText(_ date: Date) -> String {
+    date.formatted(date: .omitted, time: .standard)
+  }
+
+  private var connectionHint: String? {
+    guard let report = model.report, report.chatGPTInstalled == true else { return nil }
+    if report.cdpReachable == false, report.badgeStartupAgentRunning == true {
+      return isChinese
+        ? "如 ChatGPT 正在运行，请先保存工作并按 ⌘Q 完全退出。再从原图标打开 ChatGPT，等待侧栏加载后点「立即检查」。"
+        : "If ChatGPT is open, save your work and quit it with ⌘Q. Reopen it from its usual icon, wait for the sidebar, then click Check now."
+    }
+    if report.cdpReachable == true, report.mainWindowCount == 0 {
+      return isChinese
+        ? "请打开 ChatGPT 主窗口，再点「立即检查」。"
+        : "Open the main ChatGPT window, then click Check now."
+    }
+    return nil
   }
 
   private var monitorValue: String {
@@ -293,8 +358,11 @@ struct BadgeIntegrationSettingsView: View {
 
   private var chatGPTValue: String {
     guard let report = model.report else { return isChinese ? "未检查" : "Not checked" }
+    if report.chatGPTInstalled == false {
+      return isChinese ? "未找到 ChatGPT" : "ChatGPT not found"
+    }
     guard report.cdpReachable == true else {
-      return isChinese ? "本地接口未连接" : "Local interface disconnected"
+      return isChinese ? "等待本机连接" : "Waiting for local connection"
     }
     let count = report.injectedWindowCount ?? 0
     return count > 0
