@@ -92,7 +92,9 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
     relativeTo date: Date = Date(),
     maxAge: TimeInterval = 15 * 60
   ) -> Bool {
-    Self.isStale(updatedAt: updatedAt, relativeTo: date, maxAge: maxAge)
+    if Self.isStale(updatedAt: updatedAt, relativeTo: date, maxAge: maxAge) { return true }
+    let resets = [resetsAt] + (additionalWindows ?? []).map(\.resetsAt)
+    return resets.compactMap { $0 }.contains { $0 > updatedAt && $0 <= date }
   }
 
   public static func isStale(

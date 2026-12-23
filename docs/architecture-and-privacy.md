@@ -37,6 +37,29 @@ Persisted macOS usage data is limited to display-oriented values such as quota
 percentage, reset time, recent daily token counts, and language. The repository
 contains no live account snapshot.
 
+The TCP fallback is restricted to loopback, with at most eight simultaneous
+connections and a two-second lifetime per connection. If all ports are busy,
+Monitor retries with a delay that doubles from one to thirty seconds. A local
+process can read the display payload. The account fingerprint binds a reading
+to an account for the Badge and is **not** client authentication. The payload
+can include a known plan tier, token counts, a pseudonymous fingerprint and
+numeric reset-credit summaries. It excludes raw identities, arbitrary plan
+labels and individual credit records. Snapshot and preference files are
+atomically replaced with owner-only permissions. Old quota JSON is never
+rebroadcast from disk.
+
+## Quota selection and freshness
+
+An explicit Codex entry in the per-product response takes precedence over
+the legacy mirror, even when empty. If that entry is absent, Monitor accepts
+the legacy Codex response, including older replies without a product ID.
+Other products cannot supply a missing window. The weekly interval closest
+to seven days wins among valid windows in the six-to-eight-day range.
+The menu refreshes at least once a minute under normal conditions, and
+sooner near an upcoming reset. A failed attempt backs off for 15, 30, then
+60 seconds. A crossed reset makes a cached reading stale. Only a successful
+server reading can restore the displayed allowance.
+
 ## Global reset history and forecast
 
 The app reads the public `GET /api/timeline` and `GET /api/forecast` endpoints

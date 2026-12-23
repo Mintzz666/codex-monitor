@@ -111,7 +111,8 @@ struct UsageMenuView: View {
         remainingPercent: viewModel.snapshot?.remainingPercent,
         resetsAt: viewModel.snapshot?.resetsAt,
         color: .primary,
-        barHeight: 9
+        barHeight: 9,
+        showsWeeklyCountdown: true
       )
 
       ForEach(viewModel.snapshot?.additionalWindows ?? []) { window in
@@ -200,7 +201,8 @@ struct UsageMenuView: View {
     resetsAt: Date?,
     color: Color,
     barHeight: CGFloat,
-    showsRelativeCountdown: Bool = false
+    showsRelativeCountdown: Bool = false,
+    showsWeeklyCountdown: Bool = false
   ) -> some View {
     VStack(alignment: .leading, spacing: 5) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -221,7 +223,16 @@ struct UsageMenuView: View {
       .accessibilityLabel(label)
       .accessibilityValue(percentText(remainingPercent))
 
-      if showsRelativeCountdown {
+      if showsWeeklyCountdown, let resetsAt {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+          let countdown = language.resetCountdownText(resetsAt, now: context.date)
+          Text([absoluteResetText(resetsAt), countdown].compactMap { $0 }.joined(separator: " · "))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      } else if showsRelativeCountdown {
         TimelineView(.periodic(from: .now, by: 60)) { context in
           Text(relativeResetText(resetsAt, now: context.date))
             .font(.caption)

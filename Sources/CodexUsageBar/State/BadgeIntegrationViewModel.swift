@@ -57,7 +57,9 @@ final class BadgeIntegrationViewModel: ObservableObject {
 
   func refresh(force: Bool = false) {
     let cacheDuration: TimeInterval = isHealthy ? 30 : 5
-    if !force, let lastAttemptAt, Date().timeIntervalSince(lastAttemptAt) < cacheDuration {
+    if !force, let lastAttemptAt,
+      (0..<cacheDuration).contains(Date().timeIntervalSince(lastAttemptAt))
+    {
       return
     }
     run(action: .check)

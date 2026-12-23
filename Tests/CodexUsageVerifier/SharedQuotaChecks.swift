@@ -48,10 +48,11 @@ enum SharedQuotaChecks {
       .standardizedFileURL.resolvingSymlinksInPath().path
     let firstFingerprint = CredentialIdentity.currentFingerprint()
     try check(
-      firstFingerprint == CredentialIdentity.fingerprint(
-        canonicalCodexHome: expectedHome,
-        accountID: "first-account"
-      ),
+      firstFingerprint
+        == CredentialIdentity.fingerprint(
+          canonicalCodexHome: expectedHome,
+          accountID: "first-account"
+        ),
       "只从 ChatGPT auth account_id 生成指纹并解析 CODEX_HOME 符号链接"
     )
     try check(
@@ -84,10 +85,11 @@ enum SharedQuotaChecks {
     try Data(#"{"auth_mode":"chatgpt","account_id":"root-account"}"#.utf8)
       .write(to: authURL)
     try check(
-      CredentialIdentity.currentFingerprint() == CredentialIdentity.fingerprint(
-        canonicalCodexHome: expectedHome,
-        accountID: "root-account"
-      ),
+      CredentialIdentity.currentFingerprint()
+        == CredentialIdentity.fingerprint(
+          canonicalCodexHome: expectedHome,
+          accountID: "root-account"
+        ),
       "兼容 auth.json 根级 account_id"
     )
   }
@@ -122,7 +124,8 @@ enum SharedQuotaChecks {
     let previousHome = try setCodexHome(home.path)
     defer { restoreCodexHome(previousHome) }
 
-    let quota = #"{"id":2,"result":{"accountId":"verified-account","account_id":"verified-account","rateLimits":{"limitId":"codex","primary":{"usedPercent":12.345678901234567,"windowDurationMins":10080,"resetsAt":1893456000}},"resetCredits":{"total":5,"resetsAt":1893456000},"resetCount":7}}"#
+    let quota =
+      #"{"id":2,"result":{"accountId":"verified-account","account_id":"verified-account","rateLimits":{"limitId":"codex","primary":{"usedPercent":12.345678901234567,"windowDurationMins":10080,"resetsAt":1893456000}},"resetCredits":{"total":5,"resetsAt":1893456000,"row":"private-field"},"resetCount":7,"future":{"tokens":"private-field"},"rateLimitsByLimitId":{"other":{"accountId":"private-field"}}}}"#
     let snapshot = try await CodexAppServerClient(
       executableURL: try makeQuotaExecutable(
         in: root,
@@ -133,31 +136,53 @@ enum SharedQuotaChecks {
     let canonicalHome = URL(fileURLWithPath: home.path, isDirectory: true)
       .standardizedFileURL.resolvingSymlinksInPath().path
     try check(
-      snapshot.accountFingerprint == CredentialIdentity.fingerprint(
-        canonicalCodexHome: canonicalHome,
-        accountID: "verified-account"
-      )
+      snapshot.accountFingerprint
+        == CredentialIdentity.fingerprint(
+          canonicalCodexHome: canonicalHome,
+          accountID: "verified-account"
+        )
         && snapshot.rateLimitsJSON != nil,
       "quota accountId 与 credential 匹配后附加共享 metadata"
     )
     let sharedQuota = snapshot.rateLimitsJSON ?? ""
-    let sharedQuotaObject = try JSONSerialization.jsonObject(
-      with: Data(sharedQuota.utf8)
-    ) as? [String: Any]
+    let sharedQuotaObject =
+      try JSONSerialization.jsonObject(
+        with: Data(sharedQuota.utf8)
+      ) as? [String: Any]
     let sharedRateLimits = sharedQuotaObject?["rateLimits"] as? [String: Any]
     let sharedPrimary = sharedRateLimits?["primary"] as? [String: Any]
     let sharedResetCredits = sharedQuotaObject?["resetCredits"] as? [String: Any]
     try check(
       !sharedQuota.contains("accountId")
         && !sharedQuota.contains("account_id")
+        && !sharedQuota.contains("private-field")
         && sharedQuotaObject?["id"] == nil
         && sharedPrimary?["usedPercent"] as? Double == 12.345678901234567
         && sharedPrimary?["windowDurationMins"] as? Int == 10_080
         && sharedPrimary?["resetsAt"] as? Int == 1_893_456_000
         && sharedResetCredits?["total"] as? Int == 5
         && sharedQuotaObject?["resetCount"] as? Int == 7,
-      "只脱敏 quota 顶层账号 ID，保留窗口精度、重置时间和 resetCredits"
+      "只共享额度显示字段，移除未知嵌套字段并保留窗口精度和重置摘要"
     )
+
+    let alternate = #"""
+      {"id":2,"result":{"account_id":"verified-account",
+       "rate_limits":{"primary":{"used_percent":5,"window_duration_mins":10080}},
+       "rate_limits_by_limit_id":{"codex":{"secondary":{"used_percent":"82.5","window_duration_seconds":604800},
+         "primary":{"used_percent":9,"window_duration_mins":300,"extra":"private-field"}}}}}
+      """#.replacingOccurrences(of: "\n", with: "")
+    let canonical = try await CodexAppServerClient(
+      executableURL: try makeQuotaExecutable(in: root, quotaReply: alternate), timeout: 3
+    ).fetchUsage()
+    let json = canonical.rateLimitsJSON ?? ""
+    let identityFree = try JSONDecoder().decode(RateLimitsReadResult.self, from: Data(json.utf8))
+    let roundTrip = try WeeklyUsageSelector.select(from: identityFree, accountPlanType: nil)
+    try check(
+      canonical.usedPercent == 82.5 && roundTrip.usedPercent == canonical.usedPercent
+        && roundTrip.additionalWindows.map(\.usedPercent) == [9]
+        && !json.contains("private-field") && !json.contains("verified-account")
+        && !json.contains("used_percent"),
+      "侧栏和菜单使用一致的 Codex 读数，规范化字段和数值后再共享")
 
     let attachedTokens = snapshot.attaching(tokenUsage: nil)
     try check(
@@ -436,16 +461,17 @@ enum SharedQuotaChecks {
   ) throws -> URL {
     let executable = directory.appendingPathComponent("codex-fake")
     let reply = quotaReply ?? self.quotaReply(accountID: "server-account")
-    let rpcBody = body ?? #"""
-      while IFS= read -r line; do
-        case "$line" in
-          *'"method":"initialize"'*) printf '%s\n' '{"id":0,"result":{}}' ;;
-          *'"method":"account/read"'*) printf '%s\n' '{"id":1,"result":{"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":true}}' ;;
-          *'"method":"account/rateLimits/read"'*) printf '%s\n' '\#(reply)' ;;
-          *'"method":"account/usage/read"'*) printf '%s\n' '{"id":3,"result":{}}' ;;
-        esac
-      done
-      """#
+    let rpcBody =
+      body ?? #"""
+        while IFS= read -r line; do
+          case "$line" in
+            *'"method":"initialize"'*) printf '%s\n' '{"id":0,"result":{}}' ;;
+            *'"method":"account/read"'*) printf '%s\n' '{"id":1,"result":{"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":true}}' ;;
+            *'"method":"account/rateLimits/read"'*) printf '%s\n' '\#(reply)' ;;
+            *'"method":"account/usage/read"'*) printf '%s\n' '{"id":3,"result":{}}' ;;
+          esac
+        done
+        """#
     try Data(("#!/bin/sh\nset -eu\n" + rpcBody + "\n").utf8)
       .write(to: executable)
     try FileManager.default.setAttributes(

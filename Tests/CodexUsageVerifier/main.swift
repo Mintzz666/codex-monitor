@@ -14,6 +14,7 @@ struct CodexUsageVerifier {
       try await NetworkChecks.run()
       try await verifyLocalSnapshotBridge()
       try await verifySegmentedWidgetResponse()
+      try await verifyListenerRecovery()
       if CommandLine.arguments.contains("--integration") {
         try await runIntegrationCheck()
       }
@@ -131,8 +132,8 @@ struct CodexUsageVerifier {
     let partialUsage = try WeeklyUsageSelector.select(from: partialLimits, accountPlanType: nil)
     try expect(partialUsage.usedPercent == 36, "默认周窗口数据不完整时读取同组可用额度")
     try expect(
-      partialUsage.additionalWindows.map(\.usedPercent) == [12],
-      "附加窗口优先使用默认读数，去除镜像重复并排除其他限额组")
+      partialUsage.additionalWindows.map(\.usedPercent) == [13],
+      "周额度与附加窗口只使用同一个 Codex 分组，排除镜像和其他产品")
     let incompleteAccountWindow = try decodeRateLimits(
       """
       {"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":"unknown"}},
@@ -182,11 +183,70 @@ struct CodexUsageVerifier {
       print("PASS 拒绝把短周期误认为周限额")
     }
 
+    let now = Date(timeIntervalSince1970: 2_000_000_000)
+    let boundary = now.addingTimeInterval(9)
+    let dates = [now.addingTimeInterval(-1), now.addingTimeInterval(500), boundary]
+    try expect(
+      (0...4).map { UsageRefreshPolicy.delay(failures: $0, resets: dates, now: now) }
+        == [10, 15, 30, 60, 60],
+      "靠近最近的额度重置时间时提前刷新，失败仍按阶梯退避")
+    try expect(
+      UsageRefreshPolicy.delay(failures: 0, resets: [now], now: now) == 60
+        && UsageRefreshPolicy.delay(failures: 0, resets: [], now: now) == 60,
+      "已过期或未知的重置时间不会造成刷新循环")
+    try expect(
+      UsageRefreshPolicy.isFresh(updatedAt: now, resets: dates, maxAge: 60, now: now)
+        && !UsageRefreshPolicy.isFresh(updatedAt: now, resets: dates, maxAge: 60, now: boundary)
+        && !UsageRefreshPolicy.isFresh(updatedAt: boundary, resets: [], maxAge: 60, now: now),
+      "跨重置点或时钟回拨时不跳过刷新")
+    try verifyCodexWindowPrecedence()
     try verifyExecutableOverride()
     try verifySharedUsageStore()
     try verifyAppLanguage()
     try verifyDailyTokenSeries()
     try ResetRadarChecks.run()
+  }
+
+  private static func verifyCodexWindowPrecedence() throws {
+    let legacy = #"{"primary":{"usedPercent":8,"windowDurationMins":10080}}"#
+    let keyed = #"""
+      {"primary":{"usedPercent":93,"windowDurationMins":10080,"resetsAt":"2030-01-01T00:00:00.100Z"},
+       "secondary":{"usedPercent":44,"windowDurationMins":300,"resetsAt":0}}
+      """#
+    let other = #"{"limitId":"other","primary":{"usedPercent":4,"windowDurationMins":10080}}"#
+    let short = #"{"primary":{"usedPercent":9,"windowDurationMins":300}}"#
+    let milliseconds = try decodeRateLimits(
+      #"{"rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":10080,"resetsAt":1735000000000}}}"#
+    )
+    let unexpected = try WeeklyUsageSelector.select(
+      from: milliseconds, accountPlanType: "private-field")
+    try expect(
+      unexpected.resetsAt == nil && unexpected.sharedPlanType == nil,
+      "拒绝误作秒的毫秒时间戳及自由文本套餐名称")
+    let conflicting = try decodeRateLimits(
+      #"{"rateLimits":\#(legacy),"rateLimitsByLimitId":{"codex":\#(keyed),"other":false}}"#)
+    let usage = try WeeklyUsageSelector.select(from: conflicting, accountPlanType: nil)
+    try expect(
+      usage.remainingPercent == 7 && usage.additionalWindows.map(\.usedPercent) == [44]
+        && usage.resetsAt == Date(timeIntervalSince1970: 1_893_456_000)
+        && usage.additionalWindows.first?.resetsAt == nil,
+      "分组优先，忽略无关产品的格式变化，兼容小数秒并排除零时间戳")
+    for json in [
+      #"{"rateLimits":{"primary":{"usedPercent":-1,"windowDurationMins":10080}}}"#,
+      #"{"rateLimitsByLimitId":{"other":\#(other)}}"#,
+      #"{"rateLimits":\#(other)}"#,
+      #"{"rateLimits":\#(legacy),"rateLimitsByLimitId":{"codex":null}}"#,
+      #"{"rateLimits":\#(legacy),"rateLimitsByLimitId":{"codex":\#(other)}}"#,
+      #"{"rateLimits":\#(legacy),"rateLimitsByLimitId":{"codex":\#(short)}}"#,
+    ] {
+      let input = try decodeRateLimits(json)
+      do {
+        _ = try WeeklyUsageSelector.select(from: input, accountPlanType: nil)
+        throw VerificationFailure("不可回退到陈旧镜像或其他产品的额度")
+      } catch is UsageSelectionError {
+        print("PASS 无有效 Codex 周窗口时拒绝混用额度")
+      }
+    }
   }
 
   private static func verifyDailyTokenSeries() throws {
@@ -196,6 +256,12 @@ struct CodexUsageVerifier {
     let today = calendar.date(
       from: DateComponents(year: 2026, month: 8, day: 30, hour: 12)
     )!
+    let large = DailyTokenSeries.sevenDaysEnding(
+      on: today,
+      buckets: [
+        .init(startDate: "2026-08-30", tokens: .max), .init(startDate: "2026-08-30", tokens: 1),
+      ], timeZone: utc)
+    try expect(large.last?.tokens == .max, "异常重复用量桶不会导致整数溢出")
     let series = DailyTokenSeries.sevenDaysEnding(
       on: today,
       buckets: [
@@ -395,6 +461,12 @@ struct CodexUsageVerifier {
     let store = SharedUsageStore(directoryURL: temporaryDirectory)
     try store.save(snapshot)
     try expect(store.load() == snapshot, "共享快照原子写入与读取")
+    let file = temporaryDirectory.appendingPathComponent("usage-snapshot.json")
+    let permissions = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions]
+    try expect((permissions as? NSNumber)?.intValue == 0o600, "落盘快照仅限所有者读写")
+    try expect(
+      snapshot.isStale(relativeTo: updatedAt.addingTimeInterval(3_600), maxAge: 7_200),
+      "小组件缓存跨越重置点时展示过期标记")
     try expect(
       store.load()?.languageCode == AppLanguage.english.rawValue,
       "共享快照保留 Widget 语言"
@@ -460,7 +532,9 @@ struct CodexUsageVerifier {
       (nil, nil, nil),
       (-1, "等待重置", "Awaiting reset"),
       (0, "等待重置", "Awaiting reset"),
-      (3_599, "还剩不到 1 小时", "Less than 1h remaining"),
+      (59, "还剩不到 1 分钟", "Less than 1m remaining"),
+      (60, "还剩 1 分钟", "1m remaining"),
+      (3_599, "还剩 59 分钟", "59m remaining"),
       (3_600, "还剩 1 小时", "1h remaining"),
       (86_400, "还剩 1 天 0 小时", "1d 0h remaining"),
       (169_200, "还剩 1 天 23 小时", "1d 23h remaining"),
@@ -727,6 +801,73 @@ struct CodexUsageVerifier {
           == AppLanguage.simplifiedChinese.rawValue,
       "无用量快照时同步 Widget 语言设置"
     )
+  }
+
+  private static func verifyListenerRecovery() async throws {
+    // Reserve a system-selected loopback port, then release it after the first bind.
+    let holder = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard holder >= 0 else { throw VerificationFailure("无法创建测试套接字") }
+    var held = true
+    defer { if held { Darwin.close(holder) } }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let reserved = withUnsafeMutablePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(holder, $0, length) == 0 && Darwin.listen(holder, 1) == 0
+          && getsockname(holder, $0, &length) == 0
+      }
+    }
+    guard reserved else { throw VerificationFailure("无法保留临时回环端口") }
+    let ports = [UInt16(bigEndian: address.sin_port)]
+    let server = LocalUsageSnapshotServer(ports: ports)
+    defer { server.stop() }
+    server.updateLanguage("en")
+    server.start()
+    try await Task.sleep(nanoseconds: 350_000_000)
+    Darwin.close(holder)
+    held = false
+    let client = LocalUsageSnapshotClient(ports: ports, timeout: 0.3)
+    for _ in 0..<12 {
+      try await Task.sleep(nanoseconds: 200_000_000)
+      let reply = await withCheckedContinuation { continuation in
+        client.loadPayload { continuation.resume(returning: $0) }
+      }
+      if reply?.languageCode == "en" {
+        try expect(true, "本机端口冲突解除后无需重启即可恢复传输")
+        try await verifyIdleClients(address: address, client: client)
+        return
+      }
+    }
+    throw VerificationFailure("端口释放后未恢复共享连接")
+  }
+
+  // Clients read one server-initiated response. Holding sockets without
+  // sending or reading must not exhaust the connection budget permanently.
+  private static func verifyIdleClients(
+    address: sockaddr_in, client: LocalUsageSnapshotClient
+  ) async throws {
+    var address = address
+    var sockets: [Int32] = []
+    defer { for fd in sockets { Darwin.close(fd) } }
+    for _ in 0..<LocalUsageSnapshotBridgeConfiguration.maximumConcurrentConnections {
+      let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+      guard fd >= 0 else { throw VerificationFailure("无法建立闲置回环连接") }
+      sockets.append(fd)
+      let connected = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+        }
+      }
+      guard connected else { throw VerificationFailure("回环连接失败") }
+    }
+    try await Task.sleep(nanoseconds: 2_250_000_000)
+    let reply = await withCheckedContinuation { continuation in
+      client.loadPayload { continuation.resume(returning: $0) }
+    }
+    try expect(reply?.languageCode == "en", "闲置客户端不会耗尽本机连接名额")
   }
 
   private static func verifySegmentedWidgetResponse() async throws {

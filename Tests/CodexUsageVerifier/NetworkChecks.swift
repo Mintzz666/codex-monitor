@@ -10,11 +10,65 @@ enum NetworkChecks {
     try checkSOCKSOnlyProxy()
 
     try await checkClosedServerPipes()
+    try await checkFragmentedReplies()
+    try await checkOversizedOptionalReply()
     try await checkTimeoutIsSharedAcrossAttempts()
     try await checkTransientRPCErrorRetries()
     try await checkNotSignedInDoesNotRetry()
     try await checkMissingOptionalUsageDoesNotDelayQuota()
     try await checkInvalidParamsFallsBackInSameProcess()
+  }
+
+  private static func checkFragmentedReplies() async throws {
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = try makeExecutable(
+      named: "fragmented", in: directory,
+      body: #"""
+        IFS= read -r line
+        printf '%s\n' '{"id":0,"result":{}}'
+        IFS= read -r line
+        IFS= read -r line
+        printf '%s\n' '\#(accountReply)'
+        IFS= read -r line
+        IFS= read -r line
+        printf '{"id":3,"result":{"padding":"'
+        printf '%65536s' x
+        printf '%s\n' '","summary":{"lifetimeTokens":71}}}' '\#(rateLimitsReply)'
+        """#
+    )
+    let usage = try await CodexAppServerClient(executableURL: executable, timeout: 3).fetchUsage()
+    try expect(
+      usage.usedPercent == 12.5 && usage.tokenUsage?.lifetimeTokens == 71,
+      "读取超过单次缓冲区的分片响应及进程退出前的最后一帧")
+  }
+
+  private static func checkOversizedOptionalReply() async throws {
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = try makeExecutable(
+      named: "oversized", in: directory,
+      body: #"""
+        IFS= read -r line
+        printf '%s\n' '{"id":0,"result":{}}'
+        IFS= read -r line
+        IFS= read -r line
+        printf '%s\n' '\#(accountReply)'
+        IFS= read -r line
+        IFS= read -r line
+        printf '{"id":3,"result":{"padding":"'
+        i=0
+        while [ "$i" -lt 66 ]; do
+          printf '%65536s' x
+          i=$((i+1))
+        done
+        printf '%s\n' '","summary":{"lifetimeTokens":88}}}' '\#(rateLimitsReply)'
+        """#
+    )
+    let usage = try await CodexAppServerClient(executableURL: executable, timeout: 4).fetchUsage()
+    try expect(
+      usage.usedPercent == 12.5 && usage.tokenUsage == nil,
+      "跳过超大可选响应直到完整换行，保留其后的正常额度")
   }
 
   private static func checkClosedServerPipes() async throws {
@@ -63,8 +117,8 @@ enum NetworkChecks {
         && resolved["HTTPS_PROXY"] == "http://secure-proxy.example:8443"
         && resolved["https_proxy"] == "http://secure-proxy.example:8443"
         && Set(exceptions).isSuperset(of: [
-        "intranet.example", "localhost", "127.0.0.1", "::1",
-      ])
+          "intranet.example", "localhost", "127.0.0.1", "::1",
+        ])
         && exceptions.allSatisfy {
           !$0.contains("*")
             && !$0.localizedCaseInsensitiveContains("chatgpt")

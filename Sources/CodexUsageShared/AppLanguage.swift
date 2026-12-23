@@ -149,8 +149,12 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     guard remaining > 0 else {
       return self == .simplifiedChinese ? "等待重置" : "Awaiting reset"
     }
-    guard remaining >= 3_600 else {
-      return self == .simplifiedChinese ? "还剩不到 1 小时" : "Less than 1h remaining"
+    if remaining < 60 {
+      return self == .simplifiedChinese ? "还剩不到 1 分钟" : "Less than 1m remaining"
+    }
+    if remaining < 3_600 {
+      let minutes = Int(remaining / 60)
+      return self == .simplifiedChinese ? "还剩 \(minutes) 分钟" : "\(minutes)m remaining"
     }
 
     let totalHours = Int(remaining / 3_600)

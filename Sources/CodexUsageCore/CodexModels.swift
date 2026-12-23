@@ -26,8 +26,23 @@ struct CodexAccount: Decodable, Sendable {
 }
 
 public struct RateLimitsReadResult: Decodable, Sendable {
-  let rateLimits: CodexRateLimitSnapshot?
-  let rateLimitsByLimitId: [String: CodexRateLimitSnapshot]?
+  let codex: CodexRateLimitSnapshot?
+
+  private enum Keys: String, CodingKey { case rateLimitsByLimitId, rateLimits, codex }
+
+  public init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: Keys.self)
+    // Match the Badge. A present Codex entry is authoritative, even if it
+    // is empty. Never borrow windows from a stale mirror or another product.
+    if fields.contains(.rateLimitsByLimitId), try !fields.decodeNil(forKey: .rateLimitsByLimitId) {
+      let groups = try fields.nestedContainer(keyedBy: Keys.self, forKey: .rateLimitsByLimitId)
+      if groups.contains(.codex) {
+        codex = try groups.decodeIfPresent(CodexRateLimitSnapshot.self, forKey: .codex)
+        return
+      }
+    }
+    codex = try fields.decodeIfPresent(CodexRateLimitSnapshot.self, forKey: .rateLimits)
+  }
 }
 
 struct AccountUsageReadResult: Decodable, Sendable {
@@ -71,7 +86,11 @@ struct CodexRateLimitWindow: Decodable, Sendable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    usedPercent = container.decodeFlexibleDouble(forKey: .usedPercent)
+    // Overages exhaust a window, but a negative value must never imply
+    // that a malformed response restored all of the user's allowance.
+    usedPercent = container.decodeFlexibleDouble(forKey: .usedPercent).flatMap {
+      $0 >= 0 ? $0 : nil
+    }
 
     if let minutes = container.decodeFlexibleInt(
       forKey: .windowDurationMins
@@ -85,7 +104,11 @@ struct CodexRateLimitWindow: Decodable, Sendable {
       windowDurationMins = nil
     }
 
-    resetsAt = container.decodeFlexibleInt64(forKey: .resetsAt)
+    // The protocol uses Unix seconds. Reject missing sentinels and values
+    // outside the calendar range instead of displaying a reset in 1970.
+    resetsAt = container.decodeFlexibleInt64(forKey: .resetsAt).flatMap {
+      (1...253_402_300_799).contains($0) ? $0 : nil
+    }
   }
 }
 
@@ -108,7 +131,10 @@ extension KeyedDecodingContainer {
     if let value = try? decode(Int64.self, forKey: key) { return value }
     if let string = try? decode(String.self, forKey: key) {
       if let value = Int64(string) { return value }
-      return ISO8601DateFormatter().date(from: string).map { Int64($0.timeIntervalSince1970) }
+      let formatter = ISO8601DateFormatter()
+      if let date = formatter.date(from: string) { return Int64(date.timeIntervalSince1970) }
+      formatter.formatOptions.insert(.withFractionalSeconds)
+      return formatter.date(from: string).map { Int64($0.timeIntervalSince1970) }
     }
     return (try? decode(Double.self, forKey: key)).flatMap(Int64.init(exactly:))
   }
@@ -158,7 +184,9 @@ public enum DailyTokenSeries {
   ) -> [DailyTokenUsage] {
     var valuesByDate: [String: Int64] = [:]
     for bucket in buckets {
-      valuesByDate[bucket.startDate, default: 0] += bucket.tokens
+      let current = valuesByDate[bucket.startDate, default: 0]
+      let (sum, overflow) = current.addingReportingOverflow(bucket.tokens)
+      valuesByDate[bucket.startDate] = overflow ? .max : sum
     }
 
     var calendar = Calendar(identifier: .gregorian)
@@ -239,6 +267,17 @@ public struct UsageSnapshot: Sendable, Equatable {
     max(0, 100 - usedPercent)
   }
 
+  /// Only known product tiers can cross the local sharing boundary.
+  public var sharedPlanType: String? {
+    guard let plan = planType?.lowercased() else { return nil }
+    switch plan {
+    case "free", "go", "plus", "pro", "prolite", "team", "business", "enterprise", "edu":
+      return plan
+    default:
+      return nil
+    }
+  }
+
   public func attaching(tokenUsage: TokenUsage?) -> UsageSnapshot {
     UsageSnapshot(
       usedPercent: usedPercent,
@@ -273,6 +312,25 @@ public struct UsageSnapshot: Sendable, Equatable {
   }
 }
 
+/// A background deadline is measured from the most recent completed read.
+/// The server remains authoritative when a window rolls over.
+public enum UsageRefreshPolicy {
+  public static func delay(
+    failures: Int, resets: [Date], now: Date = Date()
+  ) -> TimeInterval {
+    if failures > 0 { return failures == 1 ? 15 : failures == 2 ? 30 : 60 }
+    let remaining = resets.map { $0.timeIntervalSince(now) }.filter { $0 > 0 }.min()
+    return min(60, (remaining ?? 60) + 1)
+  }
+
+  public static func isFresh(
+    updatedAt: Date, resets: [Date], maxAge: TimeInterval, now: Date = Date()
+  ) -> Bool {
+    let age = now.timeIntervalSince(updatedAt)
+    return age >= 0 && age < maxAge && !resets.contains { $0 > updatedAt && $0 <= now }
+  }
+}
+
 public enum UsageSelectionError: LocalizedError, Equatable {
   case noRateLimits
   case noWeeklyWindow
@@ -294,153 +352,50 @@ public enum WeeklyUsageSelector {
   private static let weeklyWindowMinutes = 7 * 24 * 60
   private static let acceptedWindowRange = (6 * 24 * 60)...(8 * 24 * 60)
 
-  private struct Candidate {
-    let snapshot: CodexRateLimitSnapshot
-    let window: CodexRateLimitWindow
-    let limitID: String
-    let sourceName: String?
-    let sourcePriority: Int
-  }
-
   public static func select(
     from result: RateLimitsReadResult,
     accountPlanType: String?
   ) throws -> UsageSnapshot {
-    var candidates: [Candidate] = []
-
-    if let defaultSnapshot = result.rateLimits {
-      appendWindows(
-        from: defaultSnapshot,
-        limitID: defaultSnapshot.limitId ?? "codex",
-        sourceName: defaultSnapshot.limitName ?? defaultSnapshot.limitId,
-        sourcePriority: 0,
-        to: &candidates
-      )
-    }
-
-    for (key, snapshot) in (result.rateLimitsByLimitId ?? [:]).sorted(by: { $0.key < $1.key }) {
-      let priority = key == "codex" ? 1 : 2
-      appendWindows(
-        from: snapshot,
-        limitID: snapshot.limitId ?? key,
-        sourceName: snapshot.limitName ?? snapshot.limitId ?? key,
-        sourcePriority: priority,
-        to: &candidates
-      )
-    }
-
-    guard !candidates.isEmpty else {
+    guard let group = result.codex, group.limitId == nil || group.limitId == "codex" else {
       throw UsageSelectionError.noRateLimits
     }
 
-    let weeklyCandidates = candidates.filter {
-      guard let duration = $0.window.windowDurationMins else {
-        return false
-      }
-      return acceptedWindowRange.contains(duration)
-    }
-
-    guard !weeklyCandidates.isEmpty else {
-      throw UsageSelectionError.noWeeklyWindow
-    }
-    let expectedLimitID = result.rateLimits?.limitId ?? "codex"
-    let accountWindows = weeklyCandidates.filter { $0.limitID == expectedLimitID }
-    let eligibleWindows = accountWindows.isEmpty ? weeklyCandidates : accountWindows
+    let windows = [group.primary, group.secondary].compactMap { $0 }
+    guard !windows.isEmpty else { throw UsageSelectionError.noRateLimits }
+    let weekly = windows.filter { acceptedWindowRange.contains($0.windowDurationMins ?? 0) }
+    guard !weekly.isEmpty else { throw UsageSelectionError.noWeeklyWindow }
+    let usable = weekly.filter { $0.usedPercent != nil }
     guard
-      let selected = eligibleWindows.filter({ $0.window.usedPercent != nil })
-        .min(by: candidateSort), let rawUsedPercent = selected.window.usedPercent
+      let chosen = usable.min(by: {
+        abs(($0.windowDurationMins ?? 0) - weeklyWindowMinutes)
+          < abs(($1.windowDurationMins ?? 0) - weeklyWindowMinutes)
+      }), let percent = chosen.usedPercent, let minutes = chosen.windowDurationMins
     else {
       throw UsageSelectionError.missingUsagePercent
     }
 
-    let duration = selected.window.windowDurationMins ?? weeklyWindowMinutes
-    let resetsAt = selected.window.resetsAt.map {
-      Date(timeIntervalSince1970: TimeInterval($0))
-    }
-
-    return UsageSnapshot(
-      usedPercent: min(100, max(0, rawUsedPercent)),
-      windowDurationMinutes: duration,
-      resetsAt: resetsAt,
-      planType: accountPlanType ?? selected.snapshot.planType,
-      limitName: selected.sourceName,
-      reachedLimitType: selected.snapshot.rateLimitReachedType,
-      additionalWindows: selectAdditionalWindows(
-        from: candidates,
-        matchingLimitID: selected.limitID
-      )
-    )
-  }
-
-  private static func selectAdditionalWindows(
-    from candidates: [Candidate],
-    matchingLimitID: String
-  ) -> [UsageWindow] {
-    var seen = Set<String>()
-    return candidates.compactMap { candidate in
-      guard
-        candidate.limitID == matchingLimitID,
-        let duration = candidate.window.windowDurationMins,
-        !acceptedWindowRange.contains(duration),
-        let usedPercent = candidate.window.usedPercent
-      else {
-        return nil
-      }
-
-      let reset = candidate.window.resetsAt.map(String.init) ?? "unknown"
-      let key = "\(matchingLimitID)-\(duration)-\(reset)"
-      guard seen.insert(key).inserted else { return nil }
-
+    let name = group.limitName ?? group.limitId ?? "codex"
+    let additional = windows.compactMap { window -> UsageWindow? in
+      guard let duration = window.windowDurationMins, !acceptedWindowRange.contains(duration),
+        let used = window.usedPercent
+      else { return nil }
+      let reset = window.resetsAt.map(String.init) ?? "unknown"
       return UsageWindow(
-        id: key,
-        label: candidate.sourceName,
-        usedPercent: usedPercent,
+        id: "codex-\(duration)-\(reset)",
+        label: name,
+        usedPercent: used,
         windowDurationMinutes: duration,
-        resetsAt: candidate.window.resetsAt.map {
-          Date(timeIntervalSince1970: TimeInterval($0))
-        }
+        resetsAt: window.resetsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
       )
     }
-    .sorted { $0.windowDurationMinutes < $1.windowDurationMinutes }
-  }
-
-  private static func appendWindows(
-    from snapshot: CodexRateLimitSnapshot,
-    limitID: String,
-    sourceName: String?,
-    sourcePriority: Int,
-    to candidates: inout [Candidate]
-  ) {
-    if let primary = snapshot.primary {
-      candidates.append(
-        Candidate(
-          snapshot: snapshot,
-          window: primary,
-          limitID: limitID,
-          sourceName: sourceName,
-          sourcePriority: sourcePriority
-        )
-      )
-    }
-    if let secondary = snapshot.secondary {
-      candidates.append(
-        Candidate(
-          snapshot: snapshot,
-          window: secondary,
-          limitID: limitID,
-          sourceName: sourceName,
-          sourcePriority: sourcePriority
-        )
-      )
-    }
-  }
-
-  private static func candidateSort(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
-    let leftDistance = abs((lhs.window.windowDurationMins ?? 0) - weeklyWindowMinutes)
-    let rightDistance = abs((rhs.window.windowDurationMins ?? 0) - weeklyWindowMinutes)
-    if leftDistance != rightDistance {
-      return leftDistance < rightDistance
-    }
-    return lhs.sourcePriority < rhs.sourcePriority
+    return UsageSnapshot(
+      usedPercent: min(100, max(0, percent)),
+      windowDurationMinutes: minutes,
+      resetsAt: chosen.resetsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) },
+      planType: accountPlanType ?? group.planType,
+      limitName: name,
+      reachedLimitType: group.rateLimitReachedType,
+      additionalWindows: additional
+    )
   }
 }

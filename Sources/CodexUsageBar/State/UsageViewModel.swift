@@ -32,7 +32,8 @@ final class UsageViewModel: ObservableObject {
   private let languageDefaults: UserDefaults
   private var languageTransition: LanguageTransitionState
   private var activated = false
-  private var refreshLoop: Task<Void, Never>?
+  private var nextRefresh: Task<Void, Never>?
+  private var recoveryRequested = false
   private var isResetRadarRefreshing = false
   private var lastResetRadarAttempt: Date?
   private var lastGeminiQuotaAttempt: Date?
@@ -71,7 +72,7 @@ final class UsageViewModel: ObservableObject {
   }
 
   deinit {
-    refreshLoop?.cancel()
+    nextRefresh?.cancel()
     localUsageServer.stop()
   }
 
@@ -125,7 +126,8 @@ final class UsageViewModel: ObservableObject {
 
   var isShowingCachedQuota: Bool {
     guard let lastUpdated else { return false }
-    return errorMessage != nil || SharedUsageSnapshot.isStale(updatedAt: lastUpdated)
+    return errorMessage != nil
+      || !UsageRefreshPolicy.isFresh(updatedAt: lastUpdated, resets: resetDates, maxAge: 150)
   }
 
   func errorDisplayText(for language: AppLanguage) -> String? {
@@ -175,15 +177,18 @@ final class UsageViewModel: ObservableObject {
     localUsageServer.start()
     ensureLaunchAtLoginEnabled()
     await refresh()
-    startRefreshLoop()
   }
 
   func refreshIfStale(maxAge: TimeInterval = 60) async {
     let accountChanged = invalidateForAccountChangeIfNeeded()
     if !accountChanged, maxAge > 0, let lastUpdated,
-      (0..<maxAge).contains(Date().timeIntervalSince(lastUpdated))
+      UsageRefreshPolicy.isFresh(updatedAt: lastUpdated, resets: resetDates, maxAge: maxAge)
     {
       scheduleSupplementaryRefreshes()
+      return
+    }
+    if isRefreshing, maxAge <= 0 || accountChanged {
+      recoveryRequested = true
       return
     }
     await refresh()
@@ -196,10 +201,14 @@ final class UsageViewModel: ObservableObject {
       return
     }
 
+    nextRefresh?.cancel()
+    nextRefresh = nil
     isRefreshing = true
     defer {
       isRefreshing = false
       applyPendingDisplayLanguageIfNeeded()
+      if activated { scheduleNextRefresh() }
+      recoveryRequested = false
     }
 
     do {
@@ -221,7 +230,9 @@ final class UsageViewModel: ObservableObject {
       publishWidgetSnapshot(fetchedSnapshot, updatedAt: updatedAt)
     } catch {
       consecutiveRefreshFailures = min(consecutiveRefreshFailures + 1, 3)
-      if !invalidateForAccountChangeIfNeeded() {
+      if invalidateForAccountChangeIfNeeded() {
+        recoveryRequested = true
+      } else {
         errorMessage =
           (error as? LocalizedError)?.errorDescription
           ?? error.localizedDescription
@@ -256,7 +267,8 @@ final class UsageViewModel: ObservableObject {
     }
     let now = Date()
     let interval: TimeInterval = application?.bundleIdentifier == Self.antigravityAppID ? 45 : 115
-    if !force, let lastGeminiQuotaAttempt, now.timeIntervalSince(lastGeminiQuotaAttempt) < interval
+    if !force, let lastGeminiQuotaAttempt,
+      (0..<interval).contains(now.timeIntervalSince(lastGeminiQuotaAttempt))
     {
       return
     }
@@ -297,7 +309,7 @@ final class UsageViewModel: ObservableObject {
   func refreshResetRadarIfStale(force: Bool = false) async {
     guard !isResetRadarRefreshing else { return }
     if !force, let lastResetRadarAttempt,
-      Date().timeIntervalSince(lastResetRadarAttempt) < 300
+      (0..<300).contains(Date().timeIntervalSince(lastResetRadarAttempt))
     {
       return
     }
@@ -374,7 +386,9 @@ final class UsageViewModel: ObservableObject {
         }
       ),
       accountFingerprint: cached.accountFingerprint,
-      rateLimitsJSON: cached.rateLimitsJSON
+      // Older disk caches may contain fields now excluded from the bridge.
+      // A new, identity-checked response is required before sharing metadata.
+      rateLimitsJSON: nil
     )
     lastUpdated = cached.updatedAt
   }
@@ -467,27 +481,26 @@ final class UsageViewModel: ObservableObject {
     isRefreshing = false
   }
 
-  private func startRefreshLoop() {
-    guard refreshLoop == nil else {
-      return
-    }
+  private var resetDates: [Date] {
+    guard let snapshot else { return [] }
+    return ([snapshot.resetsAt] + snapshot.additionalWindows.map(\.resetsAt)).compactMap { $0 }
+  }
 
-    refreshLoop = Task { [weak self] in
-      while !Task.isCancelled {
-        guard let failures = self?.consecutiveRefreshFailures else { return }
-        // Recover promptly from a dropped route, then back off during a
-        // longer outage. Successful polls retain the normal minute cadence.
-        let delay: UInt64 = failures == 0 ? 60 : (15 << (failures - 1))
-        do {
-          try await Task.sleep(nanoseconds: delay * 1_000_000_000)
-        } catch {
-          return
-        }
-        guard let self else {
-          return
-        }
-        await self.refresh()
+  private func scheduleNextRefresh() {
+    // Manual reads, wake and network recovery all replace the previous timer.
+    // Coalesce recovery events during a failing request into a single retry.
+    let delay =
+      recoveryRequested && consecutiveRefreshFailures > 0
+      ? 1 : UsageRefreshPolicy.delay(failures: consecutiveRefreshFailures, resets: resetDates)
+    nextRefresh = Task { [weak self] in
+      do {
+        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+      } catch {
+        return
       }
+      guard !Task.isCancelled, let self else { return }
+      self.nextRefresh = nil
+      await self.refresh()
     }
   }
 
@@ -588,16 +601,16 @@ final class UsageViewModel: ObservableObject {
     var sharedSnapshot = SharedUsageSnapshot(
       usedPercent: snapshot.usedPercent,
       resetsAt: snapshot.resetsAt,
-      planType: snapshot.planType,
-      limitName: snapshot.limitName,
+      planType: snapshot.sharedPlanType,
+      limitName: "codex",
       updatedAt: updatedAt,
       windowDurationMinutes: snapshot.windowDurationMinutes,
       languageCode: displayLanguage.rawValue,
       subscriptionID: selectedSubscription.rawValue,
       additionalWindows: snapshot.additionalWindows.map {
         SharedUsageWindow(
-          id: $0.id,
-          label: $0.label,
+          id: "codex-\($0.windowDurationMinutes)-\($0.resetsAt?.timeIntervalSince1970 ?? 0)",
+          label: "codex",
           usedPercent: $0.usedPercent,
           windowDurationMinutes: $0.windowDurationMinutes,
           resetsAt: $0.resetsAt
@@ -623,6 +636,9 @@ final class UsageViewModel: ObservableObject {
     }
 
     localUsageServer.update(sharedSnapshot)
+    // Display a verified cached reading without overwriting the last good
+    // account binding while the app-server is offline.
+    if snapshot.accountFingerprint != nil && snapshot.rateLimitsJSON == nil { return }
     do {
       try sharedUsageStore.save(sharedSnapshot)
     } catch {

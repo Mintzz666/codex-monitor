@@ -66,6 +66,8 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
   private var connections: [ObjectIdentifier: NWConnection] = [:]
   private var nextPortIndex = 0
   private var stopped = true
+  private var listenerRetry: DispatchWorkItem?
+  private var retryDelay: TimeInterval = 1
 
   public init(
     ports: [UInt16] = LocalUsageSnapshotBridgeConfiguration.ports
@@ -79,6 +81,7 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
         return
       }
       self.stopped = false
+      self.retryDelay = 1
       self.nextPortIndex = 0
       self.startNextListener()
     }
@@ -90,6 +93,8 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
         return
       }
       self.stopped = true
+      self.listenerRetry?.cancel()
+      self.listenerRetry = nil
       self.listener?.cancel()
       self.listener = nil
       for connection in self.connections.values {
@@ -125,7 +130,20 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
   }
 
   private func startNextListener() {
-    guard !stopped, nextPortIndex < ports.count else {
+    guard !stopped, !ports.isEmpty else { return }
+    guard nextPortIndex < ports.count else {
+      // Temporary contention must not disable widget and Badge delivery
+      // until the next app launch. Only one retry may be pending.
+      guard listenerRetry == nil else { return }
+      let retry = DispatchWorkItem { [weak self] in
+        guard let self, !self.stopped else { return }
+        self.listenerRetry = nil
+        self.nextPortIndex = 0
+        self.startNextListener()
+      }
+      listenerRetry = retry
+      queue.asyncAfter(deadline: .now() + retryDelay, execute: retry)
+      retryDelay = min(30, retryDelay * 2)
       return
     }
 
@@ -140,17 +158,26 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
       let listener = try NWListener(using: parameters, on: port)
       self.listener = listener
       listener.stateUpdateHandler = { [weak self, weak listener] state in
-        guard let self, self.listener === listener else {
+        guard let self, let listener, self.listener === listener, !self.stopped else {
           return
         }
-        if case .failed = state {
-          listener?.cancel()
+        switch state {
+        case .ready:
+          self.retryDelay = 1
+        case .failed:
+          listener.cancel()
           self.listener = nil
           self.startNextListener()
+        default:
+          break
         }
       }
-      listener.newConnectionHandler = { [weak self] connection in
-        self?.accept(connection)
+      listener.newConnectionHandler = { [weak self, weak listener] connection in
+        guard let self, let listener, self.listener === listener, !self.stopped else {
+          connection.cancel()
+          return
+        }
+        self.accept(connection)
       }
       listener.start(queue: queue)
     } catch {

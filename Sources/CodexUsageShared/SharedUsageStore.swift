@@ -1,4 +1,26 @@
+import Darwin
 import Foundation
+
+// The private file is 0600 from creation, even with the normal GUI
+// process umask. Publish only a complete encoding on the same volume.
+private func savePrivateData(_ data: Data, to destination: URL) throws {
+  let temporary = destination.deletingLastPathComponent()
+    .appendingPathComponent(".snapshot-" + UUID().uuidString)
+  let fd = Darwin.open(temporary.path, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+  guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+  let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+  do {
+    try handle.write(contentsOf: data)
+    try handle.close()
+    guard Darwin.rename(temporary.path, destination.path) == 0 else {
+      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+  } catch {
+    try? handle.close()
+    try? FileManager.default.removeItem(at: temporary)
+    throw error
+  }
+}
 
 public enum SharedUsageStoreError: LocalizedError, Equatable {
   case appGroupUnavailable(String)
@@ -59,8 +81,7 @@ public struct SharedUsageStore {
       at: fileURL.deletingLastPathComponent(),
       withIntermediateDirectories: true
     )
-    let data = try JSONEncoder().encode(snapshot)
-    try data.write(to: fileURL, options: [.atomic])
+    try savePrivateData(JSONEncoder().encode(snapshot), to: fileURL)
   }
 
   public func clear() throws {
@@ -143,7 +164,6 @@ public struct SharedWidgetPreferencesStore {
       at: fileURL.deletingLastPathComponent(),
       withIntermediateDirectories: true
     )
-    let data = try JSONEncoder().encode(preferences)
-    try data.write(to: fileURL, options: [.atomic])
+    try savePrivateData(JSONEncoder().encode(preferences), to: fileURL)
   }
 }

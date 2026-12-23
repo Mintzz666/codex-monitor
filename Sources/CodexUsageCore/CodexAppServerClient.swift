@@ -171,7 +171,7 @@ public actor CodexAppServerClient {
     if let credentialIdentity {
       if let rawQuotaResult,
         rawQuotaResult.matches(credentialIdentity),
-        let sanitizedJSON = rawQuotaResult.sanitizedJSON
+        let sanitizedJSON = rawQuotaResult.sanitizedJSON(for: selected)
       {
         snapshot = snapshot.attaching(
           accountFingerprint: credentialIdentity.fingerprint,
@@ -219,7 +219,9 @@ private struct ResetCreditSummary: Sendable {
       else { continue }
       if row["expiresAt"] is NSNull {
         known += 1
-      } else if let expiry = row["expiresAt"] as? TimeInterval, expiry > now {
+      } else if let expiry = row["expiresAt"] as? TimeInterval, expiry > now,
+        expiry <= 253_402_300_799
+      {
         known += 1
         earliest = min(earliest ?? expiry, expiry)
       }
@@ -237,17 +239,38 @@ private struct ResetCreditSummary: Sendable {
 
 private struct RawQuotaResult {
   let accountIDValues: [String?]
-  let quota: [String: Any]
+  let resetCount: Int?
+  let resetCredits: [String: Int]
   var credits: ResetCreditSummary?
 
   func matches(_ identity: CredentialIdentity) -> Bool {
-    !accountIDValues.isEmpty && accountIDValues.allSatisfy {
-      $0.map(identity.matchesQuotaAccountID) ?? false
-    }
+    !accountIDValues.isEmpty
+      && accountIDValues.allSatisfy {
+        $0.map(identity.matchesQuotaAccountID) ?? false
+      }
   }
 
-  var sanitizedJSON: String? {
-    var result = quota
+  // Construct the loopback payload from the same validated, normalized
+  // windows that the menu shows. Never forward unknown fields from the CLI.
+  func sanitizedJSON(for selected: UsageSnapshot) -> String? {
+    func window(_ used: Double, _ duration: Int, _ reset: Date?) -> [String: Any] {
+      var fields: [String: Any] = ["usedPercent": used, "windowDurationMins": duration]
+      fields["resetsAt"] = reset?.timeIntervalSince1970
+      return fields
+    }
+
+    var group: [String: Any] = [
+      "limitId": "codex",
+      "primary": window(selected.usedPercent, selected.windowDurationMinutes, selected.resetsAt),
+    ]
+    group["planType"] = selected.sharedPlanType
+    if let secondary = selected.additionalWindows.first {
+      group["secondary"] = window(
+        secondary.usedPercent, secondary.windowDurationMinutes, secondary.resetsAt)
+    }
+    var result: [String: Any] = ["rateLimits": group]
+    if !resetCredits.isEmpty { result["resetCredits"] = resetCredits }
+    result["resetCount"] = resetCount
     result["rateLimitResetCredits"] = credits?.sharedValue
     guard let data = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
     else { return nil }
@@ -256,9 +279,10 @@ private struct RawQuotaResult {
 }
 
 private func parseRawQuotaResult(from responseData: Data) -> RawQuotaResult? {
-  guard let response = try? JSONSerialization.jsonObject(with: responseData)
-    as? [String: Any],
-    var result = response["result"] as? [String: Any]
+  guard
+    let response = try? JSONSerialization.jsonObject(with: responseData)
+      as? [String: Any],
+    let result = response["result"] as? [String: Any]
   else {
     return nil
   }
@@ -267,14 +291,18 @@ private func parseRawQuotaResult(from responseData: Data) -> RawQuotaResult? {
     result[$0] != nil
   }
   let accountIDValues = accountIDKeys.map { result[$0] as? String }
-  for key in accountIDKeys {
-    result.removeValue(forKey: key)
+  var legacyCredits: [String: Int] = [:]
+  if let fields = result["resetCredits"] as? [String: Any] {
+    if let total = fields["total"] as? Int, total >= 0 { legacyCredits["total"] = total }
+    if let reset = fields["resetsAt"] as? Int, (1...253_402_300_799).contains(reset) {
+      legacyCredits["resetsAt"] = reset
+    }
   }
-  let summary = ResetCreditSummary(result.removeValue(forKey: "rateLimitResetCredits"))
   return RawQuotaResult(
     accountIDValues: accountIDValues,
-    quota: result,
-    credits: summary
+    resetCount: (result["resetCount"] as? Int).flatMap { $0 >= 0 ? $0 : nil },
+    resetCredits: legacyCredits,
+    credits: ResetCreditSummary(result["rateLimitResetCredits"])
   )
 }
 
@@ -331,7 +359,8 @@ public enum CodexAppServerProcessEnvironment {
     base: [String: String] = ProcessInfo.processInfo.environment,
     systemProxies: [String: Any]? = nil
   ) -> [String: String] {
-    let settings = systemProxies
+    let settings =
+      systemProxies
       ?? (SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:])
     var updated = base
     for key in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
@@ -371,8 +400,7 @@ public enum CodexAppServerProcessEnvironment {
         .filter { $0 != "<local>" }
         .map { $0.hasPrefix("*.") ? String($0.dropFirst()) : $0 }
       for host in ["localhost", "127.0.0.1", "::1"] + systemExceptions
-        where !exceptions.contains(host)
-      {
+      where !exceptions.contains(host) {
         exceptions.append(host)
       }
       updated["no_proxy"] = exceptions.joined(separator: ",")
@@ -481,7 +509,9 @@ private struct CodexAppServerProbe: Sendable {
     )
 
     let deadline = ProcessInfo.processInfo.systemUptime + timeout
-    var buffer = Data()
+    var frame = Data()
+    var discardingLine = false
+    var bytes = [UInt8](repeating: 0, count: 16_384)
     var responses: [Int: Data] = [:]
     let outputDescriptor = outputHandle.fileDescriptor
     let currentFlags = fcntl(outputDescriptor, F_GETFL)
@@ -519,13 +549,13 @@ private struct CodexAppServerProbe: Sendable {
       if pollResult > 0,
         descriptor.revents & Int16(POLLIN | POLLHUP) != 0
       {
-        var bytes = [UInt8](repeating: 0, count: 16_384)
         let byteCount = bytes.withUnsafeMutableBytes {
           Darwin.read(outputDescriptor, $0.baseAddress, $0.count)
         }
         if byteCount > 0 {
-          buffer.append(contentsOf: bytes.prefix(byteCount))
-          try consumeLines(from: &buffer, into: &responses)
+          try consumeLines(
+            bytes.prefix(byteCount), frame: &frame, discardingLine: &discardingLine,
+            into: &responses)
         } else if byteCount == 0 {
           // EOF is permanent even if the child is still running.
           if responses[1] != nil, responses[2] != nil { return responses }
@@ -563,7 +593,7 @@ private struct CodexAppServerProbe: Sendable {
         didSendAccountDataRequests = true
       }
 
-      if let data = responses[2] {
+      if rateLimitsReceivedAt == nil, let data = responses[2] {
         let header = try JSONDecoder().decode(RPCResponseHeader.self, from: data)
         if let error = header.error {
           if error.code == -32602, !didRetryRateLimitParameters {
@@ -574,7 +604,7 @@ private struct CodexAppServerProbe: Sendable {
           } else {
             throw error
           }
-        } else if rateLimitsReceivedAt == nil {
+        } else {
           rateLimitsReceivedAt = ProcessInfo.processInfo.systemUptime
           if let credits = parseRawQuotaResult(from: data)?.credits,
             credits.count > 0, !credits.hasDetails, credits.count != cachedCreditCount
@@ -594,7 +624,9 @@ private struct CodexAppServerProbe: Sendable {
         }
       }
 
-      if !process.isRunning {
+      // A short-lived helper may have exited with a final response still
+      // queued in the pipe. Read through EOF before reporting termination.
+      if pollResult == 0, !process.isRunning {
         if responses[1] != nil, responses[2] != nil {
           return responses
         }
@@ -623,16 +655,32 @@ private struct CodexAppServerProbe: Sendable {
   }
 
   private func consumeLines(
-    from buffer: inout Data,
+    _ bytes: ArraySlice<UInt8>,
+    frame: inout Data,
+    discardingLine: inout Bool,
     into responses: inout [Int: Data]
   ) throws {
-    while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-      let line = Data(buffer[..<newlineIndex])
-      buffer.removeSubrange(...newlineIndex)
-
-      guard !line.isEmpty else {
+    // Search only new bytes, even for fragmented replies. Bound an
+    // unterminated frame independent of the process timeout.
+    var rest = bytes
+    while !rest.isEmpty {
+      let newline = rest.firstIndex(of: 0x0A)
+      let end = newline ?? rest.endIndex
+      if discardingLine || frame.count + (end - rest.startIndex) > 4 * 1_024 * 1_024 {
+        // Discard through the delimiter. Never parse a tail as a new RPC
+        // reply, or lose a valid quota to a huge optional usage message.
+        frame = Data()
+        discardingLine = newline == nil
+        guard let newline else { return }
+        rest = rest[(newline + 1)...]
         continue
       }
+      frame.append(contentsOf: rest[..<end])
+      guard let newline else { return }
+      rest = rest[(newline + 1)...]
+      let line = frame
+      frame = Data()
+      guard !line.isEmpty else { continue }
 
       let header: RPCResponseHeader
       do {
@@ -644,7 +692,7 @@ private struct CodexAppServerProbe: Sendable {
       if header.id == 0, let error = header.error {
         throw error
       }
-      if let id = header.id, (0...4).contains(id) {
+      if let id = header.id, (0...4).contains(id), responses[id] == nil {
         responses[id] = line
       }
     }
