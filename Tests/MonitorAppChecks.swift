@@ -532,7 +532,8 @@ struct MonitorAppChecks {
       let usage = UsageSnapshot(
         usedPercent: 37, windowDurationMinutes: 10080,
         resetsAt: midnight.addingTimeInterval(3600), planType: "pro", limitName: "codex",
-        reachedLimitType: nil, tokenUsage: TokenUsage(
+        reachedLimitType: nil,
+        tokenUsage: TokenUsage(
           lifetimeTokens: 115, peakDailyTokens: nil, currentStreakDays: nil,
           dailyBuckets: dailyBuckets),
         accountFingerprint: "daily-fixture", rateLimitsJSON: "{}", observedAt: before)
@@ -659,8 +660,26 @@ struct MonitorAppChecks {
       "menu and widget agree on all four balances, timestamps and SGT resets")
     let aligned = UsageTimelineEntry(
       date: base, snapshot: display, gemini: gemini, languageCode: "zh-Hans", clock: .singapore)
+    func dailyExample(today: Int64?, language: String) -> UsageTimelineEntry {
+      let clock = MonitorClock.singapore
+      var history = Array((display.dailyTokenUsage ?? []).dropLast())
+      if let today {
+        history.append(.init(startDate: clock.format(base, "yyyy-MM-dd"), tokens: today))
+      }
+      let example = SharedUsageSnapshot(
+        usedPercent: display.usedPercent, resetsAt: display.resetsAt, planType: display.planType,
+        limitName: "codex", updatedAt: display.updatedAt, windowDurationMinutes: 10080,
+        additionalWindows: display.additionalWindows, dailyTokenUsage: history,
+        dailyTokenUsageVersion: SharedUsageSnapshot.reportedDailyTokenUsageVersion,
+        lifetimeTokens: display.lifetimeTokens)
+      return UsageTimelineEntry(
+        date: base, snapshot: example, gemini: gemini, languageCode: language, clock: clock)
+    }
     let cases: [(String, UsageTimelineEntry, Bool, Bool)] = [
       ("widget-large", aligned, true, false),
+      ("widget-pending", dailyExample(today: nil, language: "zh-Hans"), true, false),
+      ("widget-zero", dailyExample(today: 0, language: "zh-Hans"), true, false),
+      ("widget-pending-en", dailyExample(today: nil, language: "en"), true, true),
       ("widget-medium", aligned, false, false),
       ("widget-reset", entries[1], false, true),
       ("widget-expired", entries[3], false, false),
