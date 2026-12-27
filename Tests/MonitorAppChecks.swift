@@ -91,6 +91,15 @@ struct MonitorAppChecks {
     check(
       m.ledger.plan == nil && m.geminiQuota == nil && !m.codexMeters.isEmpty,
       "session reset isolation")
+    let empty = fixture("empty")
+    check(
+      empty.allMeters.isEmpty && !empty.menuBarText.contains("%") && empty.cards == nil,
+      "both providers absent")
+    let collecting = fixture("collecting")
+    check(
+      collecting.page == .trends
+        && collecting.ledger.report(for: collecting.codexMeters[0], at: base)?.points.count == 1,
+      "collecting has one reading")
     let data = fixture("reset")
     check(
       data.codexMeters.first?.state(at: base) == .pendingReset
@@ -118,6 +127,113 @@ struct MonitorAppChecks {
         && ProviderPolicy.delay(failures: 3, resets: [], normal: 105, now: base) == 90,
       "bounded retries")
     check(!FileManager.default.fileExists(atPath: dir.path), "fixture wrote no production data")
+  }
+
+  static func exerciseAlertMessages() {
+    let key = BudgetKey(service: "Codex", identity: "fixture", window: "weekly")
+    let settings = BudgetAlertSettings(enabled: [.verifiedReset, .planEnded])
+    let reset = base.addingTimeInterval(600)
+    let nearDeadline = base.addingTimeInterval(510)
+    let afterReset = base.addingTimeInterval(610)
+    for verified in [true, false] {
+      var monitor = BudgetMonitor(key: key)
+      _ = monitor.observe(
+        BudgetReading(observedAt: base, remainingPercent: 80, resetsAt: reset), at: base,
+        settings: settings)
+      let target = verified ? reset : base.addingTimeInterval(540)
+      let plan = monitor.makePlan(at: base, targetAt: target, reservePercent: 25, mode: .reserve)
+      _ = monitor.observe(
+        BudgetReading(observedAt: nearDeadline, remainingPercent: 7.4, resetsAt: reset),
+        at: nearDeadline, plan: plan, settings: settings)
+      let update = monitor.observe(
+        BudgetReading(
+          observedAt: afterReset, remainingPercent: 100, resetsAt: reset.addingTimeInterval(600)),
+        at: afterReset, plan: plan, settings: settings)
+      for lang in [AppLanguage.simplifiedChinese, .english] {
+        let restored = lang.choose("已确认额度恢复", "Allowance restored")
+        let ending =
+          verified
+          ? lang.choose("低于保留量", "below reserve") : lang.choose("结果待核实", "result unknown")
+        let detail =
+          verified
+          ? lang.choose("临近截止剩余 7.4%", "Remaining near deadline 7.4%")
+          : lang.choose("打开 Monitor 查看记录", "Open Monitor for details")
+        for events in [update.events, Array(update.events.reversed())] {
+          let messages = AlertMessage.make(events: events, language: lang, clock: .singapore)
+          check(
+            messages.count == 1 && messages.first?.headline.contains(restored) == true
+              && messages.first?.headline.contains(ending) == true
+              && messages.first?.detail == detail,
+            "grouped reset and plan ending use closing evidence in \(lang.rawValue)")
+        }
+      }
+    }
+  }
+
+  static func exerciseGeminiHubGeneration() {
+    let model = fixture("empty")
+    let first = "47101-1799815000-125413"
+    let replacement = "47101-1799815000-822641"
+    let reset = base.addingTimeInterval(10_000)
+    func source(_ hubGeneration: String?) -> GeminiSource {
+      GeminiReader.hubSource(
+        bundleIdentifier: GeminiReader.antigravity, appPID: 47000,
+        appLaunchDate: base.addingTimeInterval(-1000), hubGeneration: hubGeneration)
+    }
+    func receive(_ hubGeneration: String?, remaining: Double, after seconds: TimeInterval)
+      -> QuotaMeter
+    {
+      let observedAt = base.addingTimeInterval(seconds)
+      model.previewNow = observedAt
+      model.receiveGemini(
+        GeminiObservation(
+          source: source(hubGeneration),
+          quota: GeminiQuotaSnapshot(
+            weekly: GeminiQuotaWindow(remainingPercent: remaining, resetsAt: reset),
+            fiveHour: nil, fetchedAt: observedAt)))
+      return model.geminiMeters.first!
+    }
+    let initial = receive(first, remaining: 80, after: 0)
+    model.startPlan(
+      meter: initial, target: base.addingTimeInterval(5000), reserve: 5, mode: .reserve)
+    _ = receive(first, remaining: 79, after: 600)
+    _ = receive(first, remaining: 77, after: 1200)
+    let sameHub = receive(first, remaining: 75, after: 1800)
+    let sameReport = model.ledger.report(for: sameHub, at: model.now)
+    check(
+      model.ledger.plan != nil
+        && sameReport?.points.count == 4 && sameReport?.trends.first?.ratePerHour == 10,
+      "Gemini hub continuity retains trend and plan")
+    let newHub = receive(replacement, remaining: 74, after: 1980)
+    let newReport = model.ledger.report(for: newHub, at: model.now)
+    check(
+      model.ledger.plan == nil && newHub.current(at: model.now) == 74
+        && newReport?.points.count == 1
+        && newReport?.trends.allSatisfy { $0.ratePerHour == nil } == true,
+      "Gemini hub restart with the same PID and GUI process clears trend history and plan")
+    check(
+      source(first) != source("47102-1799815000-125413"),
+      "different Gemini hub PIDs have distinct source generations")
+    let handoff = model.handoffText(at: model.now)
+    check(
+      handoff.contains("Antigravity") && !handoff.contains("47101") && !handoff.contains("822641"),
+      "Gemini handoff omits hub process identity")
+
+    model.startPlan(
+      meter: newHub, target: base.addingTimeInterval(5000), reserve: 5, mode: .reserve)
+    check(model.ledger.plan != nil, "replacement hub can start a new plan")
+    model.setNotifications(true)
+    let unverified = receive(nil, remaining: 7, after: 2160)
+    let unverifiedSource = model.geminiSource
+    check(
+      model.ledger.plan == nil && unverified.current(at: model.now) == 7,
+      "unverified hub quota is visible and ends the plan")
+    let nextUnverified = receive(nil, remaining: 6, after: 2340)
+    check(
+      model.geminiSource != unverifiedSource
+        && model.ledger.report(for: nextUnverified, at: model.now) == nil
+        && model.alertHistory.isEmpty,
+      "unverified hubs have no trend or repeated low quota alerts")
   }
 
   static func exerciseControls() {
@@ -394,9 +510,28 @@ struct MonitorAppChecks {
         .filter { $0.current(at: value.date) != nil }.count
     }
     check(counts == [4, 3, 1, 0], "widget expires individual windows without a new live reading")
+    // Stress the 42-second boundary above. The presentation samples use
+    // the exact same instants and balances as the four-window menu.
+    let menu = fixture("four")
+    let display = SharedUsageSnapshot(
+      usedPercent: snapshot.usedPercent,
+      resetsAt: base.addingTimeInterval(3 * 86400 + 4400), planType: snapshot.planType,
+      limitName: snapshot.limitName, updatedAt: snapshot.updatedAt, windowDurationMinutes: 10080,
+      additionalWindows: [
+        .init(
+          id: "q", label: nil, usedPercent: 21, windowDurationMinutes: 300,
+          resetsAt: base.addingTimeInterval(7400))
+      ], dailyTokenUsage: snapshot.dailyTokenUsage,
+      lifetimeTokens: snapshot.lifetimeTokens)
+    check(
+      QuotaMeter.codex(display) == menu.codexMeters
+        && QuotaMeter.gemini(gemini) == menu.geminiMeters,
+      "menu and widget agree on all four balances, timestamps and SGT resets")
+    let aligned = UsageTimelineEntry(
+      date: base, snapshot: display, gemini: gemini, languageCode: "zh-Hans", clock: .singapore)
     let cases: [(String, UsageTimelineEntry, Bool, Bool)] = [
-      ("widget-large", entry, true, false),
-      ("widget-medium", entry, false, false),
+      ("widget-large", aligned, true, false),
+      ("widget-medium", aligned, false, false),
       ("widget-reset", entries[1], false, true),
       ("widget-expired", entries[3], false, false),
       (
@@ -429,6 +564,9 @@ struct MonitorAppChecks {
     NSApp.finishLaunching()
     alarm(12)
     exerciseModel()
+    exerciseResetBoundaries()
+    exerciseAlertMessages()
+    exerciseGeminiHubGeneration()
     exerciseControls()
     do { try exerciseWidget() } catch {
       fputs("FAIL native capture \(error)\n", stderr)
@@ -440,5 +578,81 @@ struct MonitorAppChecks {
       exit(0)
     }
     RunLoop.main.run()
+  }
+}
+
+extension MonitorAppChecks {
+  static func exerciseResetBoundaries() {
+    let model = fixture("empty")
+    let reset = base.addingTimeInterval(10)
+    let week = base.addingTimeInterval(40000)
+    func push(
+      _ offset: Double, boundary: Date?, identity: String = "A",
+      includeWeek: Bool = true, includeShort: Bool = true
+    ) {
+      let t = base.addingTimeInterval(offset)
+      model.previewNow = t
+      let short = UsageWindow(
+        id: "test", label: "codex", usedPercent: 91,
+        windowDurationMinutes: 300, resetsAt: boundary)
+      let json =
+        #"{"rateLimits":{"limitId":"codex","primary":{"usedPercent":38,"windowDurationMins":10080},"secondary":{"usedPercent":91,"windowDurationMins":300}}}"#
+      model.receiveCodex(
+        UsageSnapshot(
+          usedPercent: includeWeek ? 38 : 91,
+          windowDurationMinutes: includeWeek ? 10080 : 300,
+          resetsAt: includeWeek ? week : boundary, planType: "plus", limitName: "codex",
+          reachedLimitType: nil, additionalWindows: includeShort && includeWeek ? [short] : [],
+          accountFingerprint: identity, rateLimitsJSON: json, observedAt: t), at: t)
+      let source = GeminiSource(name: "Mock", generation: identity, usesCLI: false)
+      model.receiveGemini(
+        .init(
+          source: source,
+          quota: .init(
+            weekly: includeWeek ? .init(remainingPercent: 8.6, resetsAt: week) : nil,
+            fiveHour: includeShort ? .init(remainingPercent: 9, resetsAt: boundary) : nil,
+            fetchedAt: t)))
+    }
+    push(0, boundary: reset)
+    push(1, boundary: nil)
+    let short = model.allMeters.filter { $0.minutes == 300 }
+    check(
+      short.count == 2
+        && short.allSatisfy {
+          $0.current(at: model.now) == 9 && $0.state(at: reset) == .pendingReset
+            && model.ledger.report(for: $0, at: model.now)?.isCurrent == false
+        }, "missing reset retains both expiry cutoffs without projecting from them")
+    let data = model.snapshot?.rateLimitsJSON?.data(using: .utf8)
+    let fields = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let group = fields?["rateLimits"] as? [String: Any]
+    let secondary = group?["secondary"] as? [String: Any]
+    check(
+      secondary?["resetsAt"] as? Double == reset.timeIntervalSince1970,
+      "normalized Badge payload shares the prior cutoff")
+    push(2, boundary: nil, includeShort: false)
+    check(
+      model.menuBarText.contains("62%·"), "Codex dual to single preserves the partial indicator")
+    push(11, boundary: nil)
+    let later = model.allMeters.filter { $0.minutes == 300 }
+    check(
+      later.count == 2 && later.allSatisfy { $0.state(at: model.now) == .pendingReset }
+        && model.allMeters.filter { $0.current(at: model.now) != nil }.count == 2,
+      "omitted windows cannot resurrect elapsed short quotas while both weekly quotas remain available"
+    )
+    push(12, boundary: reset)
+    check(
+      model.allMeters.filter { $0.current(at: model.now) != nil }.count == 2,
+      "late old cycle ignored")
+    push(13, boundary: base.addingTimeInterval(1000))
+    check(
+      model.allMeters.allSatisfy { $0.current(at: model.now) != nil },
+      "explicit new cycles recover independently")
+    push(14, boundary: nil, identity: "B", includeWeek: false)
+    check(
+      model.codexMeters.first?.resetsAt == nil && model.geminiMeters.last?.resetsAt == nil
+        && !model.codexHasMissingWindow, "other account and hub inherit no cutoff or missing window"
+    )
+    model.resetGeminiSession()
+    check(model.geminiMeters.isEmpty, "manual Gemini clear drops session data")
   }
 }

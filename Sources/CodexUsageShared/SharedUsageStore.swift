@@ -90,16 +90,16 @@ public struct SharedUsageStore {
     try FileManager.default.removeItem(at: fileURL)
   }
 
-  /// A reachable Monitor can explicitly clear the current account's data.
-  /// Only a disconnected widget falls back to its last local reading.
-  public func widgetSnapshot(after payload: LocalUsageSnapshotPayload?) -> SharedUsageSnapshot? {
-    guard let payload else { return load()?.withoutQuotaMetadata(cached: true) }
-    guard let snapshot = payload.snapshot?.withoutQuotaMetadata() else {
-      try? clear()
-      return nil
-    }
-    if snapshot != load() { try? save(snapshot) }
-    return snapshot
+  /// A widget may miss the invalidation that follows an account switch.
+  /// Only the app-owned shared snapshot can authorize offline history. A
+  /// missing or inaccessible group must never resurrect a private copy.
+  public func widgetSnapshot(
+    after payload: LocalUsageSnapshotPayload?, shared: SharedUsageStore? = nil
+  ) -> SharedUsageSnapshot? {
+    // Retire the redundant pre-1.8 cache. Only preferences are cached privately.
+    if let fileURL, FileManager.default.fileExists(atPath: fileURL.path) { try? clear() }
+    if let payload { return payload.snapshot?.withoutQuotaMetadata() }
+    return shared?.load()?.withoutQuotaMetadata(cached: true)
   }
 }
 
@@ -108,8 +108,13 @@ public struct SharedWidgetPreferences: Codable, Equatable, Sendable {
   public let subscriptionID: String?
 
   public let clock: MonitorClock?
+  public let monitorID: UUID?
 
-  public init(languageCode: String, subscriptionID: String? = nil, clock: MonitorClock? = nil) {
+  public init(
+    languageCode: String, subscriptionID: String? = nil, clock: MonitorClock? = nil,
+    monitorID: UUID? = nil
+  ) {
+    self.monitorID = monitorID
     self.clock = clock
     self.languageCode = languageCode
     self.subscriptionID = subscriptionID

@@ -65,9 +65,12 @@ struct MeterLine: View {
           Text(language.choose("剩余", "Left")).font(.caption).foregroundStyle(.secondary)
         }
         if low {
-          Label(language.choose("余额偏低", "Low"), systemImage: "exclamationmark.circle.fill")
-            .labelStyle(.titleAndIcon).font(.system(size: 10, weight: .medium)).foregroundStyle(
-              color)
+          Label(
+            value == 0 ? language.choose("已耗尽", "Empty") : language.choose("余额偏低", "Low"),
+            systemImage: "exclamationmark.circle.fill"
+          )
+          .labelStyle(.titleAndIcon).font(.system(size: 10, weight: .medium)).foregroundStyle(
+            color)
         }
         if state != .current {
           Text(state.label(language)).font(.caption)

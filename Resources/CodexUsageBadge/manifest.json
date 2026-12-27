@@ -3,7 +3,7 @@
   "product": "Codex Usage Badge",
   "upstreamVersion": "0.9.1",
   "buildId": "mintzz-independent-quota",
-  "pinnedAgentSHA256": "f1eb4b0af07b58265821e877f7c9b020db55be19417c9c25435494188a9898ff",
+  "pinnedAgentSHA256": "a49c9d081167952bb0ae6acbb6b97871a7c864ec37337dcc2f1450bb288cf2cf",
   "originalRepository": "https://github.com/jaykinhoo9/codex-usage-badge",
   "license": "MIT",
   "runtimeFiles": [
@@ -19,9 +19,9 @@
   "files": {
     "LICENSE": "4d8a4ca224f090dc1225e603aae39d6d4dbefa34dcf7515f70c886806329a755",
     "NOTICE.md": "03689f46623061dc2f11093219c4809a03f5b39de080d21a8e5ad996f80540fb",
-    "agent.cjs": "f1eb4b0af07b58265821e877f7c9b020db55be19417c9c25435494188a9898ff",
-    "health.cjs": "8e69c2b2e72ea261196d39b4bf0ac7866e5c0fa766590531eb8b941328c7f715",
-    "local-customization/project-thread-color/agent-folder-color.cjs": "f1eb4b0af07b58265821e877f7c9b020db55be19417c9c25435494188a9898ff",
+    "agent.cjs": "a49c9d081167952bb0ae6acbb6b97871a7c864ec37337dcc2f1450bb288cf2cf",
+    "health.cjs": "6e013146846542043017bd1ddf849e058dc6e777dc976249e8d3866d4030614e",
+    "local-customization/project-thread-color/agent-folder-color.cjs": "a49c9d081167952bb0ae6acbb6b97871a7c864ec37337dcc2f1450bb288cf2cf",
     "local-customization/project-thread-color/backup-before-gpt-project-association/agent.cjs": "9ade7f6e7388c4408551fcf843ecb9a8691e8223ba9334619a5148071cc549c6",
     "local-customization/project-thread-color/backup-v0.9.1/README.txt": "9c9b838c7a1c088ae5084b6640cec32f28dc13a478f265ee5d94207b306baee8",
     "local-customization/project-thread-color/backup-v0.9.1/SHA256SUMS.txt": "52d054ca4ec258b7756f7634bdcaba9ff00e2cae19c65fb2de58fe5e6b81430c",
@@ -38,9 +38,9 @@
     "local-customization/project-thread-color/启动ChatGPT并加载外观.command": "439c0db6fbbd179f16bbf63d831a42bd35543d2207476c2db717c6bfa8c04f3b",
     "local-customization/project-thread-color/回退到GPT文件夹映射修复前.command": "d84af2bcde44910174235e6b2844fb5daf7801f3836731e40dccb390cad159f2",
     "local-customization/project-thread-color/回退到原版.command": "7165866c1d687130fc0c5e343c44070164b8d2e430cb33183ca5e7d7317cfc25",
-    "local-customization/project-thread-color/当前优化版记录.json": "c86e88a350fe40720e7032e114d63e741e96892e1c8de800c6a23da15352dbbe",
-    "local-customization/project-thread-color/恢复优化版.command": "55b4538ab5967e3045f4263b5cd808edaf0600cc49086f166959f4f228e36506",
-    "local-customization/project-thread-color/说明.txt": "e1501adb56b05a48d1536be8939d6403f19bd448e419697b1bf99c1bc0672d9d",
+    "local-customization/project-thread-color/当前优化版记录.json": "ad2c3f8a2a4ebe5e958f8088428b6bbf14a60b99cac3933be8ed2849926872ec",
+    "local-customization/project-thread-color/恢复优化版.command": "7ec4a98268b663ce8259b054c8f7e62cfa9f439705fc276e1a770f94efb9f350",
+    "local-customization/project-thread-color/说明.txt": "7a24d855581b997ad361696f7da5695cae26e1436f24a9bea26e23c6ad4d27dc",
     "macos/shortcuts.cjs": "87ec8d2e271e1b01bdeb90a6d9a8c324b5735c2b75d10fff5a3550ee0e40f5dd",
     "macos/startup/bridge": "6d35f24d30d422e9b80948c2784f3ff63d8592e449b1f38b447cf5204827ade3",
     "macos/startup/controller.cjs": "1c0e6e36aa5b63da69351da82a90d0855ddb0d18717847e25057c1e342b468be",
@@ -48,6 +48,6 @@
     "manage.cjs": "194a837da7ebba73752f406dfab771cce1cc339222c796d9595098a5fdfdd585",
     "network-agent.cjs": "7d802059a49571c78f6415e92a565ca8bd8af5a8b0197d45c5532bdc96ed5bbf",
     "network-health.cjs": "93328235300afa0c99cd079d91d360a57ae41cae71741aaf68a96fe64a5dcb56",
-    "shared-quota.cjs": "fba5b6add5aafcb171b9cf5aa1448bd56582368a8273c34da0178ec8e5e1ffd7"
+    "shared-quota.cjs": "501b0148fc646f225f86b508efc430f2f3e068c50dd63124d8b6389049c46691"
   }
 }

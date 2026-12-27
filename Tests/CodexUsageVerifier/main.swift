@@ -854,9 +854,26 @@ struct CodexUsageVerifier {
     let withMetadata = SharedUsageSnapshot(
       usedPercent: 47, resetsAt: nil, planType: nil, limitName: nil, updatedAt: updatedAt,
       accountFingerprint: "fixture", rateLimitsJSON: "{}", quotaSourceVersion: 1)
-    _ = widgetCache.widgetSnapshot(after: .init(snapshot: withMetadata, languageCode: "en"))
-    try expect(widgetCache.load() == withMetadata.withoutQuotaMetadata(), "小组件本地缓存只写展示字段")
-    try expect(widgetCache.widgetSnapshot(after: nil) != nil, "Monitor 离线时保留最后一次小组件读数")
+    let clean = widgetCache.widgetSnapshot(after: .init(snapshot: withMetadata, languageCode: "en"))
+    try expect(
+      clean == withMetadata.withoutQuotaMetadata() && widgetCache.load() == nil,
+      "小组件仅收展示字段，不重复写私有额度副本")
+    let appStore = SharedUsageStore(directoryURL: directory.appendingPathComponent("group"))
+    try appStore.save(withMetadata)
+    let offline = widgetCache.widgetSnapshot(after: nil, shared: appStore)
+    try expect(
+      offline == withMetadata.withoutQuotaMetadata(cached: true),
+      "Monitor 离线时仅使用共享区保留的历史读数")
+    try widgetCache.save(withMetadata.withoutQuotaMetadata())
+    try appStore.clear()
+    try expect(
+      widgetCache.widgetSnapshot(after: nil, shared: appStore) == nil && widgetCache.load() == nil,
+      "错过切号清除通知后断线，不恢复小组件私有目录里的旧账号记录")
+    try widgetCache.save(withMetadata.withoutQuotaMetadata())
+    try expect(
+      widgetCache.widgetSnapshot(after: nil) == nil && widgetCache.load() == nil,
+      "共享区不可用时禁止使用无法核验的旧副本")
+    try widgetCache.save(withMetadata.withoutQuotaMetadata())
 
     server.invalidateSnapshot()
     let invalidatedPayload = await withCheckedContinuation { continuation in
@@ -898,6 +915,29 @@ struct CodexUsageVerifier {
           == AppLanguage.simplifiedChinese.rawValue,
       "无用量快照时同步 Widget 语言设置"
     )
+    server.update(expected)
+    let both = LocalUsageSnapshotClient(ports: languagePorts + ports, timeout: 0.25)
+    func load(_ client: LocalUsageSnapshotClient, _ id: UUID?) async -> LocalUsageSnapshotPayload? {
+      await withCheckedContinuation { continuation in
+        client.loadPayload(monitorID: id) { continuation.resume(returning: $0) }
+      }
+    }
+    let selected = await load(both, nil)
+    try expect(
+      selected?.snapshot == expected && selected?.monitorID == server.monitorID,
+      "无启动标识时首个空端口不遮住后续有读数的实例")
+    languageServer.updateGeminiQuota(quota)
+    let other = await load(both, server.monitorID)
+    try expect(
+      other?.snapshot == expected && other?.geminiQuota == nil,
+      "按启动标识选择 Widget 数据，不混合两台本地实例的读数")
+    server.invalidateSnapshot()
+    let clear = await load(both, server.monitorID)
+    try expect(
+      clear?.monitorID == server.monitorID && clear?.snapshot == nil && clear?.geminiQuota == nil,
+      "当前发布者的切号清除优先于另一实例的有值快照")
+    let none = await load(both, UUID())
+    try expect(none == nil, "已退出的发布者不回退到其他实例")
   }
 
   private static func verifyListenerRecovery() async throws {

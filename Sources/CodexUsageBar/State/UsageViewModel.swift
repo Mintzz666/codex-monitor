@@ -65,6 +65,9 @@ final class UsageViewModel: ObservableObject {
   private var consecutiveRefreshFailures = 0
   private var geminiFailures = 0
   private var observedAccountFingerprint: String?
+  private var codexLimits = ResetBoundaries()
+  private var geminiLimits = ResetBoundaries()
+  var codexHasMissingWindow: Bool { codexLimits.partial }
   private var radarGeneration = 0
   private var lastRadarAttempt: Date?
   private static let resetRadarStorageKey = "codex-reset-radar-v1"
@@ -279,18 +282,22 @@ final class UsageViewModel: ObservableObject {
     }
   }
 
-  func receiveCodex(_ reading: UsageSnapshot, at time: Date) {
+  func receiveCodex(_ input: UsageSnapshot, at time: Date) {
+    if let fingerprint = input.accountFingerprint, ledger.identity(.codex) != fingerprint {
+      alertHistory.removeAll { $0.id.hasPrefix("quota-Codex-") }
+      ledger.bind(.codex, to: fingerprint)
+    }
+    codexLimits.begin(input.accountFingerprint ?? observedAccountFingerprint)
+    let reading = codexLimits.codex(input, ledger: ledger, at: time)
     snapshot = reading
     lastUpdated = time
     errorMessage = nil
     showingDiskCache = false
     consecutiveRefreshFailures = 0
-    if let fingerprint = reading.accountFingerprint, ledger.identity(.codex) != fingerprint {
-      alertHistory.removeAll { $0.id.hasPrefix("quota-Codex-") }
-      ledger.bind(.codex, to: fingerprint)
-    }
     let verified = reading.accountFingerprint != nil && reading.rateLimitsJSON != nil
-    ingest(.codex, meters: verified ? codexMeters : [], cardExpiry: cards?.expiry)
+    ingest(
+      .codex, meters: verified ? codexMeters.filter(codexLimits.confirmed) : [],
+      cardExpiry: cards?.expiry)
     if !isPreview { publish(reading, at: time, cached: false) }
   }
 
@@ -339,24 +346,28 @@ final class UsageViewModel: ObservableObject {
   func receiveGemini(_ result: GeminiObservation?) {
     geminiAttempted = true
     if let result {
-      if result.source.generation != ledger.identity(.gemini) {
+      // An unidentifiable hub is display-only. Giving it a new budget
+      // monitor on every refresh would repeat one-time low quota alerts.
+      let generation = result.source.supportsHistory ? result.source.generation : nil
+      if generation != ledger.identity(.gemini) {
         alertHistory.removeAll { $0.id.hasPrefix("quota-Gemini-") }
       }
-      if ledger.bind(.gemini, to: result.source.generation) {
+      if ledger.bind(.gemini, to: generation) {
         notice = displayLanguage.choose(
           "Gemini 来源已变化，原计划已结束", "Gemini source changed. Monitoring stopped.")
       }
       geminiSource = result.source
-      geminiQuota = result.quota
+      geminiLimits.begin(result.source.generation)
+      geminiQuota = geminiLimits.gemini(result.quota)
       geminiQuotaIsStale = false
       geminiFailures = 0
     } else {
       geminiFailures = min(3, geminiFailures + 1)
       geminiQuotaIsStale = true
     }
-    ingest(.gemini, meters: geminiMeters)
+    ingest(.gemini, meters: geminiMeters.filter(geminiLimits.confirmed))
     guard !isPreview else { return }
-    localUsageServer.updateGeminiQuota(result?.quota)
+    localUsageServer.updateGeminiQuota(result == nil ? nil : geminiQuota)
     requestWidgetRefresh()
   }
 
@@ -480,6 +491,7 @@ final class UsageViewModel: ObservableObject {
   func resetGeminiSession() {
     guard !isGeminiRefreshing else { return }
     let ended = ledger.bind(.gemini, to: nil)
+    geminiLimits = ResetBoundaries()
     alertHistory.removeAll { $0.id.hasPrefix("quota-Gemini-") }
     geminiQuota = nil
     geminiSource = nil
@@ -565,7 +577,8 @@ final class UsageViewModel: ObservableObject {
     guard !isPreview else { return }
     localUsageServer.updateLanguage(displayLanguage.rawValue, usesLocalTime: clock == .local)
     let value = SharedWidgetPreferences(
-      languageCode: displayLanguage.rawValue, subscriptionID: "codex", clock: clock)
+      languageCode: displayLanguage.rawValue, subscriptionID: "codex", clock: clock,
+      monitorID: localUsageServer.monitorID)
     if sharedWidgetPreferencesStore.load() != value {
       try? sharedWidgetPreferencesStore.save(value)
     }
@@ -598,6 +611,8 @@ final class UsageViewModel: ObservableObject {
       ),
       accountFingerprint: observedAccountFingerprint, rateLimitsJSON: nil,
       observedAt: cached.updatedAt)
+    codexLimits.begin(observedAccountFingerprint)
+    if let snapshot { _ = codexLimits.codex(snapshot, ledger: ledger, at: cached.updatedAt) }
     lastUpdated = cached.updatedAt
     showingDiskCache = true
   }
@@ -607,6 +622,7 @@ final class UsageViewModel: ObservableObject {
     let current = sources.fingerprint()
     guard current != observedAccountFingerprint else { return false }
     observedAccountFingerprint = current
+    codexLimits = ResetBoundaries()
     snapshot = nil
     lastUpdated = nil
     errorMessage = nil
@@ -752,6 +768,8 @@ final class UsageViewModel: ObservableObject {
   func loadPreview(at end: Date, scenario: String, language: AppLanguage?) {
     previewNow = end
     previewScenario = scenario
+    codexLimits = ResetBoundaries()
+    geminiLimits = ResetBoundaries()
     displayLanguage = language ?? displayLanguage
     languageTransition = LanguageTransitionState(current: displayLanguage)
     ledger = MonitorLedger()
@@ -759,15 +777,15 @@ final class UsageViewModel: ObservableObject {
     let weekly = end.addingTimeInterval(3 * 86400 + 4400)
     let card = end.addingTimeInterval(19 * 3600)
     let source = GeminiSource(name: "Antigravity", generation: "preview", usesCLI: false)
-    let hasCodex = scenario != "gemini-only"
-    let hasGemini = scenario != "codex-only"
+    let hasCodex = scenario != "gemini-only" && scenario != "empty"
+    let hasGemini = scenario != "codex-only" && scenario != "empty"
     let shortOnly = scenario == "short-only"
     let daily = DailyTokenSeries.sevenDaysEnding(on: end, buckets: [], timeZone: clock.zone)
     let bucketSamples = zip(
       daily, [420_000, 760_000, 510_000, 1_240_000, 930_000, 1_520_000, 680_000]
     )
     .map { DailyTokenUsage(startDate: $0.startDate, tokens: Int64($1)) }
-    let first = scenario == "empty" ? 0 : 60
+    let first = ["empty", "collecting"].contains(scenario) ? 0 : 60
     notificationsEnabled = false
     for step in stride(from: first, through: 0, by: -1) {
       let sample = end.addingTimeInterval(-Double(step * 180) - 12)
@@ -820,6 +838,124 @@ final class UsageViewModel: ObservableObject {
       historyUpdatedAt: end, fetchedAt: end)
     notificationsEnabled = scenario == "alerts"
     launchAtLoginEnabled = true
-    page = MonitorPage(rawValue: scenario) ?? (scenario == "form" ? .budget : .overview)
+    page =
+      MonitorPage(rawValue: scenario)
+      ?? (scenario == "form" ? .budget : scenario == "collecting" ? .trends : .overview)
+  }
+}
+
+// One provider identity at a time. A reply may omit a reset date, including
+// just as the previous cycle ends. Retain the last explicit cutoff for display
+// expiry only. Do not project a budget from an imputed cycle, or copy a balance.
+private struct ResetBoundaries {
+  private var identity: String?
+  private var known: [Int: Date] = [:]
+  private var present = Set<Int>()
+  private var inferred = Set<Int>()
+  private var expected = Set<Int>()
+
+  private func slot(_ minutes: Int) -> Int { (8640...11520).contains(minutes) ? 10080 : minutes }
+
+  mutating func begin(_ id: String?) {
+    if identity != id {
+      self = Self()
+      identity = id
+    }
+    present.removeAll()
+    inferred.removeAll()
+  }
+
+  var partial: Bool { !expected.isSubset(of: present) }
+
+  mutating func resolve(_ minutes: Int, _ supplied: Date?, prior: @autoclosure () -> Date? = nil)
+    -> Date?
+  {
+    let key = slot(minutes)
+    present.insert(key)
+    if key == 300 || key == 10080 { expected.insert(key) }
+    if let supplied {
+      if known.count >= 4, known[key] == nil,
+        let other = known.keys.first(where: { !expected.contains($0) })
+      {
+        known[other] = nil
+      }
+      known[key] = supplied
+      return supplied
+    }
+    guard let cutoff = known[key] ?? prior() else { return nil }
+    inferred.insert(key)
+    return cutoff
+  }
+
+  func confirmed(_ meter: QuotaMeter) -> Bool { !inferred.contains(slot(meter.minutes)) }
+
+  mutating func codex(_ value: UsageSnapshot, ledger: MonitorLedger, at time: Date) -> UsageSnapshot
+  {
+    func previous(_ duration: Int) -> Date? {
+      let sample = QuotaMeter(
+        .codex, minutes: duration, remaining: nil, observedAt: nil, resetsAt: nil)
+      return ledger.report(for: sample, at: time)?.latest?.resetsAt
+    }
+    let duration = value.windowDurationMinutes
+    let primary = resolve(duration, value.resetsAt, prior: previous(duration))
+    let additional = value.additionalWindows.map { item in
+      let minutes = item.windowDurationMinutes
+      return UsageWindow(
+        id: item.id, label: item.label, usedPercent: item.usedPercent,
+        windowDurationMinutes: minutes,
+        resetsAt: resolve(minutes, item.resetsAt, prior: previous(minutes)))
+    }
+    guard !inferred.isEmpty else { return value }
+
+    // The sidebar reads a second, normalized copy of these exact two windows.
+    // Keep both encodings behind the same boundary; never forward an unbounded
+    // raw value if a future producer changes its shape.
+    var encoded: String?
+    if let data = value.rateLimitsJSON?.data(using: .utf8),
+      var fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      var group = fields["rateLimits"] as? [String: Any]
+    {
+      var complete = true
+      for (name, minutes, reset) in [
+        ("primary", duration, primary),
+        ("secondary", additional.first?.windowDurationMinutes ?? 0, additional.first?.resetsAt),
+      ] {
+        guard let reset, inferred.contains(slot(minutes)) else { continue }
+        guard var window = group[name] as? [String: Any],
+          window["windowDurationMins"] as? Int == minutes
+        else {
+          complete = false
+          break
+        }
+        window["resetsAt"] = reset.timeIntervalSince1970
+        group[name] = window
+      }
+      fields["rateLimits"] = group
+      if complete,
+        let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+      {
+        encoded = String(data: data, encoding: .utf8)
+      }
+    }
+    return UsageSnapshot(
+      usedPercent: value.usedPercent, windowDurationMinutes: duration,
+      resetsAt: primary, planType: value.planType, limitName: value.limitName,
+      reachedLimitType: value.reachedLimitType, additionalWindows: additional,
+      tokenUsage: value.tokenUsage, accountFingerprint: value.accountFingerprint,
+      rateLimitsJSON: encoded, observedAt: value.observedAt)
+  }
+
+  mutating func gemini(_ value: GeminiQuotaSnapshot) -> GeminiQuotaSnapshot {
+    let week = value.weekly.map {
+      GeminiQuotaWindow(
+        remainingPercent: $0.remainingPercent,
+        resetsAt: resolve(10080, $0.resetsAt))
+    }
+    let short = value.fiveHour.map {
+      GeminiQuotaWindow(
+        remainingPercent: $0.remainingPercent,
+        resetsAt: resolve(300, $0.resetsAt))
+    }
+    return GeminiQuotaSnapshot(weekly: week, fiveHour: short, fetchedAt: value.fetchedAt)
   }
 }

@@ -60,6 +60,7 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
     let rolledBack = lastAttemptAt.map { now.timeIntervalSince($0) < -5 } ?? false
     let priorGeneration = generation
     let priorResetAnchor = resetAnchor
+    let priorKnownReset = latest?.resetsAt == nil ? nil : earliestReset
     if rolledBack {
       generation &+= 1
       latest = nil
@@ -155,7 +156,8 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
     let trackingBefore = planTracking
     let planEnded = updatePlan(
       plan, at: now, accepted: accepted, priorGeneration: priorGeneration,
-      priorResetAnchor: priorResetAnchor, interruptedAt: priorOutage,
+      priorResetAnchor: priorResetAnchor, priorKnownReset: priorKnownReset,
+      interruptedAt: priorOutage,
       discontinuous: discontinuous, rolledBack: rolledBack)
     if planEnded != nil || trackingBefore?.id != planTracking?.id
       || trackingBefore?.deadline != planTracking?.deadline
@@ -215,7 +217,8 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
 
   private mutating func updatePlan(
     _ plan: BudgetPlan?, at now: Date, accepted: BudgetReading?, priorGeneration: UInt64,
-    priorResetAnchor: Date?, interruptedAt: Date?, discontinuous: Bool, rolledBack: Bool
+    priorResetAnchor: Date?, priorKnownReset: Date?, interruptedAt: Date?, discontinuous: Bool,
+    rolledBack: Bool
   ) -> BudgetPlanStatus? {
     guard let plan, plan.key == key else { return nil }
     if planTracking?.id != plan.id {
@@ -239,11 +242,13 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
     if now >= tracking.deadline {
       let deadlineAge = now.timeIntervalSince(tracking.deadline)
       let endpointAge = tracking.deadline.timeIntervalSince(tracking.endpoint.observedAt)
-      // A newly observed cycle after the deadline does not invalidate a recent pre-deadline read.
-      let changedAfterDeadline =
+      let readAtOrAfterDeadline = accepted.map { $0.observedAt >= tracking.deadline } ?? false
+      let oldCycleCoversDeadline = matchesCycle && balanceMatches && readAtOrAfterDeadline
+      // A new cycle read alone cannot place the transition on either side of a manual deadline.
+      let resetAtDeadline =
         priorGeneration == plan.generation && priorResetAnchor == plan.resetAnchor
-        && resetAnchor != priorResetAnchor
-        && (accepted.map { $0.observedAt >= tracking.deadline } ?? false)
+        && priorKnownReset == tracking.deadline && resetAnchor != priorResetAnchor
+        && readAtOrAfterDeadline
       let resumedBeforeDeadline = accepted.map { $0.observedAt <= tracking.deadline } ?? false
       let hadInterruption =
         discontinuous || (interruptedAt.map { $0 <= tracking.deadline } ?? false)
@@ -255,8 +260,8 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
         && (accepted.map {
           $0.observedAt > tracking.deadline && $0.remainingPercent < plan.reservePercent
         } ?? false)
-      if !rolledBack, accepted != nil, !offlineAtDeadline, !crossedBetweenReads,
-        (matchesCycle && balanceMatches) || changedAfterDeadline,
+      if !rolledBack, !offlineAtDeadline, !crossedBetweenReads,
+        oldCycleCoversDeadline || resetAtDeadline,
         (0..<BudgetSeries.freshness).contains(deadlineAge),
         (0..<BudgetSeries.freshness).contains(endpointAge)
       {
@@ -280,11 +285,11 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
     let tracking = planTracking.flatMap { $0.id == plan.id ? $0 : nil }
     let deadline = tracking?.deadline ?? plan.targetAt
     if let tracking, let outcome = tracking.outcome {
-      let verified = outcome == .completed || outcome == .completedBelowReserve
       return BudgetPlanProgress(
         status: outcome, targetAt: deadline,
-        consumedPercent: verified ? planDrop(plan, from: tracking.endpoint) : nil,
-        budgetRemainingPercent: verified ? remainingBudget(plan, from: tracking.endpoint) : nil,
+        consumedPercent: outcome.isVerifiedOutcome ? planDrop(plan, from: tracking.endpoint) : nil,
+        budgetRemainingPercent: outcome.isVerifiedOutcome
+          ? remainingBudget(plan, from: tracking.endpoint) : nil,
         suggestedRatePerHour: nil, projectedRemaining: nil, risk: .ended)
     }
     let hours = deadline.timeIntervalSince(now) / 3600
@@ -412,7 +417,12 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
       events.append(event(.planReserve, relatedAt: report.plan?.targetAt, status: .atReserve))
     }
     if let planEnded, enabled.contains(.planEnded) {
-      events.append(event(.planEnded, relatedAt: report.plan?.targetAt, status: planEnded))
+      events.append(
+        BudgetAlertEvent(
+          kind: .planEnded, key: key, occurredAt: now,
+          remainingPercent: planEnded.isVerifiedOutcome
+            ? planTracking?.endpoint.remainingPercent : nil,
+          relatedAt: report.plan?.targetAt, planStatus: planEnded))
     }
     return events
   }

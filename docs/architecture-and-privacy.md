@@ -14,9 +14,11 @@ Optional community forecast ◄── public requests to codex-reset.com
 The widget prefers the live bridge even when the App Group has a cached reading.
 It schedules per-window expiration entries. WidgetKit decides when timelines are
 displayed. A reachable bridge can clear the Codex cache while still providing
-Gemini values. A disconnected widget marks the Codex record as historical.
-Only Codex display fields go to the widget private cache. The system may keep a
-rendered widget or delivered notification independently of Monitor.
+Gemini values. A per-launch UUID in the App Group preferences selects one
+publisher when ports overlap. Offline, the widget can use only a retained App
+Group record, marked as historical. The widget retires its old private usage
+cache, keeps only preferences and hides stale account details. A rendered widget
+or a delivered notification can remain on screen until macOS updates it.
 
 ## macOS boundary
 
@@ -34,8 +36,10 @@ A separate local file at `~/Library/Application Support/Codex Monitor/usage-ledg
 stores the current Codex fingerprint, a bounded history of percentages and times,
 budget and deduplication state. Only the owner can read the file. Monitor verifies
 the identity again before resuming estimates. It keeps Gemini readings, source
-and budget in memory. A source change starts a new Gemini history. An account
-change inside the same process is not observable, so clear the session manually.
+and budget in memory. Changing the responding hub process starts a new history.
+If the process lifetime cannot be verified the reading is display-only.
+An account change inside the same process is not observable, so clear the
+session manually.
 Only an explicit handoff action copies the account-level summary. Clipboard and
 notification history may be retained by macOS. No chats or task names are needed.
 
@@ -57,7 +61,9 @@ the legacy mirror, even when empty. If that entry is absent, Monitor accepts
 the legacy Codex response, including older replies without a product ID.
 Other products cannot supply a missing window. The weekly interval closest
 to seven days wins among valid windows in the six-to-eight-day range.
-A five-hour-only reply remains usable. The menu normally polls Codex 60 seconds after a successful read, and
+A five-hour-only reply remains usable. When a previously reported reset time
+disappears, the last known boundary still retires that window. No forecast
+is based on a carried-forward reset date. The menu normally polls Codex 60 seconds after a successful read, and
 sooner near an upcoming reset. A failed attempt backs off for 15, 30, then
 60 seconds. A crossed reset makes a cached reading stale. Only a successful
 server reading can restore the displayed allowance. Each window has a 150-second

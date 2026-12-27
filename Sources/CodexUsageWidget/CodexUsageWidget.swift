@@ -65,16 +65,9 @@ private struct UsageTimelineProvider: TimelineProvider {
     // An App Group hit is not proof that a live provider still owns this account.
     // A reachable bridge is authoritative even when one or both quotas are absent.
     let shared = appGroupPreferencesStore.load()
-    localClient.loadPayload { payload in
+    localClient.loadPayload(monitorID: shared?.monitorID) { payload in
       let cached = widgetPreferencesCacheStore.load()
-      let snapshot: SharedUsageSnapshot?
-      if let payload {
-        snapshot = widgetCacheStore.widgetSnapshot(after: payload)
-      } else {
-        snapshot =
-          appGroupStore.load()?.withoutQuotaMetadata(cached: true)
-          ?? widgetCacheStore.widgetSnapshot(after: nil)
-      }
+      let snapshot = widgetCacheStore.widgetSnapshot(after: payload, shared: appGroupStore)
       let language =
         payload?.languageCode ?? shared?.languageCode ?? cached?.languageCode
         ?? snapshot?.languageCode
@@ -138,7 +131,9 @@ struct UsageWidgetView: View {
         service(.codex, meters: QuotaMeter.codex(entry.snapshot), large: large)
         Divider()
         service(.gemini, meters: QuotaMeter.gemini(entry.gemini), large: large)
-        if large, let snapshot = entry.snapshot {
+        if large, let snapshot = entry.snapshot,
+          QuotaMeter.codex(snapshot).contains(where: { $0.current(at: entry.date) != nil })
+        {
           Divider()
           HStack {
             Text(l.choose("Codex · 近 7 天 Token", "Codex · 7-day tokens")).font(
@@ -150,7 +145,7 @@ struct UsageWidgetView: View {
           HStack {
             Text(planDisplayName(snapshot))
             Spacer()
-            Text(l.choose("累计  ", "Lifetime  ") + (snapshot.lifetimeTokens.map(tokenText) ?? "—"))
+            Text(l.choose("历史累计  ", "Lifetime  ") + (snapshot.lifetimeTokens.map(tokenText) ?? "—"))
           }.foregroundStyle(.secondary).font(.system(size: 10))
         }
         Spacer(minLength: 0)
@@ -297,10 +292,13 @@ struct UsageWidgetView: View {
   }
 
   private func latestDailyTokenText(_ snapshot: SharedUsageSnapshot) -> String {
-    guard let tokens = snapshot.dailyTokenUsage?.suffix(7).last?.tokens else {
-      return "—"
-    }
-    return tokenText(tokens)
+    guard let bucket = snapshot.dailyTokenUsage?.last else { return "—" }
+    let day = String(bucket.startDate.prefix(10))
+    let label =
+      day == entry.clock.format(entry.date, "yyyy-MM-dd")
+      ? language.choose("今日", "Today")
+      : String(day.suffix(5)).replacingOccurrences(of: "-", with: "/")
+    return label + "  " + tokenText(bucket.tokens)
   }
 
   private func tokenText(_ tokens: Int64) -> String {

@@ -13,13 +13,15 @@ public struct LocalUsageSnapshotPayload: Codable, Equatable, Sendable {
   public let languageCode: String?
   public let geminiQuota: GeminiQuotaSnapshot?
   public let usesLocalTime: Bool
+  public let monitorID: UUID?
 
   public init(
     snapshot: SharedUsageSnapshot?,
     languageCode: String?,
     geminiQuota: GeminiQuotaSnapshot? = nil,
-    usesLocalTime: Bool = false
+    usesLocalTime: Bool = false, monitorID: UUID? = nil
   ) {
+    self.monitorID = monitorID
     self.snapshot = snapshot
     self.languageCode = languageCode
     self.geminiQuota = geminiQuota
@@ -28,7 +30,7 @@ public struct LocalUsageSnapshotPayload: Codable, Equatable, Sendable {
 
   private enum LegacyKeys: String, CodingKey { case usedPercent, updatedAt }
   private enum CodingKeys: String, CodingKey {
-    case snapshot, languageCode, geminiQuota, usesLocalTime, bridgeVersion
+    case snapshot, languageCode, geminiQuota, usesLocalTime, bridgeVersion, monitorID
   }
 
   public init(from decoder: Decoder) throws {
@@ -59,12 +61,14 @@ public struct LocalUsageSnapshotPayload: Codable, Equatable, Sendable {
     }
     self.init(
       snapshot: snapshot, languageCode: language, geminiQuota: gemini,
-      usesLocalTime: (try? fields.decode(Bool.self, forKey: .usesLocalTime)) ?? false)
+      usesLocalTime: (try? fields.decode(Bool.self, forKey: .usesLocalTime)) ?? false,
+      monitorID: try? fields.decode(UUID.self, forKey: .monitorID))
   }
 
   public func encode(to encoder: Encoder) throws {
     var fields = encoder.container(keyedBy: CodingKeys.self)
     try fields.encode(2, forKey: .bridgeVersion)
+    try fields.encodeIfPresent(monitorID, forKey: .monitorID)
     try fields.encode(usesLocalTime, forKey: .usesLocalTime)
     try fields.encode(snapshot, forKey: .snapshot)
     try fields.encodeIfPresent(languageCode, forKey: .languageCode)
@@ -73,6 +77,9 @@ public struct LocalUsageSnapshotPayload: Codable, Equatable, Sendable {
 }
 
 public final class LocalUsageSnapshotServer: @unchecked Sendable {
+  // A random launch identifier binds WidgetKit to the publisher of its
+  // preferences. It carries no user information or lasting device identity.
+  public let monitorID = UUID()
   private let ports: [NWEndpoint.Port]
   private let queue = DispatchQueue(
     label: "com.example.codexmonitor.snapshot-server"
@@ -261,7 +268,7 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
       let payload = LocalUsageSnapshotPayload(
         snapshot: value, languageCode: languageCode,
         geminiQuota: geminiQuota?.isStale() == false ? geminiQuota : nil,
-        usesLocalTime: usesLocalTime
+        usesLocalTime: usesLocalTime, monitorID: monitorID
       )
       guard let bytes = try? JSONEncoder().encode(payload),
         bytes.count <= LocalUsageSnapshotBridgeConfiguration.maximumPayloadSize
@@ -324,19 +331,19 @@ public final class LocalUsageSnapshotClient: @unchecked Sendable {
   }
 
   public func loadPayload(
-    completion: @escaping (LocalUsageSnapshotPayload?) -> Void
+    monitorID: UUID? = nil, completion: @escaping (LocalUsageSnapshotPayload?) -> Void
   ) {
     queue.async {
-      self.attempt(portIndex: 0, completion: completion)
+      self.attempt(portIndex: 0, monitorID: monitorID, fallback: nil, completion: completion)
     }
   }
 
   private func attempt(
-    portIndex: Int,
+    portIndex: Int, monitorID: UUID?, fallback: LocalUsageSnapshotPayload?,
     completion: @escaping (LocalUsageSnapshotPayload?) -> Void
   ) {
     guard portIndex < ports.count else {
-      completion(nil)
+      completion(fallback)
       return
     }
 
@@ -356,10 +363,18 @@ public final class LocalUsageSnapshotClient: @unchecked Sendable {
       completed = true
       connection.stateUpdateHandler = nil
       connection.cancel()
-      if let payload {
+      if let payload, let monitorID, payload.monitorID == monitorID {
+        // A clear from the active publisher outranks another instance's data.
+        completion(payload)
+      } else if let payload, monitorID == nil, payload.snapshot != nil || payload.geminiQuota != nil
+      {
         completion(payload)
       } else {
-        attempt(portIndex: portIndex + 1, completion: completion)
+        // Older publishers have no launch ID. An empty one is only a
+        // fallback until every port has been tried. Never combine providers.
+        attempt(
+          portIndex: portIndex + 1, monitorID: monitorID,
+          fallback: monitorID == nil ? fallback ?? payload : nil, completion: completion)
       }
     }
 

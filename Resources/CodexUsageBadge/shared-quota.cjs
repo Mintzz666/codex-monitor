@@ -310,6 +310,8 @@ async function readSharedQuota(options = {}) {
   let identityChanged = false;
   const sameIdentity = () => initial && resolveIdentityState()?.fingerprint === initial.fingerprint;
   const readPayload = options.readPayload ?? readPortPayload;
+  const nowMilliseconds = () => typeof options.now === 'function' ? options.now() : Date.now();
+  let geminiFallback = null;
 
   const ports = Array.isArray(options.ports) ? options.ports : DEFAULT_PORTS;
   for (const port of ports) {
@@ -317,17 +319,22 @@ async function readSharedQuota(options = {}) {
     const text = await readPayload(port, { timeoutMs: options.timeoutMs });
     if (text === null) continue;
     if (initial && !sameIdentity()) identityChanged = true;
-    const now = typeof options.now === 'function' ? options.now() : Date.now();
+    const now = nowMilliseconds();
     const identity = identityChanged ? null : initial?.identity;
     let response = validatePayload(text, identity, now);
-    if (response) {
-      if (identity && !sameIdentity()) {
-        identityChanged = true;
-        response = validatePayload(text, null, now);
-      }
-      if (response) return response;
+    if (response && identity && !sameIdentity()) {
+      identityChanged = true;
+      response = validatePayload(text, null, now);
     }
+    if (hasRealCodexWindow(response)) return response;
+
+    // Keep the first fresh Gemini-only packet while looking for same-account Codex.
+    // Provider data and preferences must come from the same Monitor instance.
+    if (geminiFallback && !isFresh(geminiFallback.geminiQuota.fetchedAt, now)) geminiFallback = null;
+    geminiFallback ??= response;
+    if (geminiFallback && (!initial || identityChanged)) return geminiFallback;
   }
+  if (geminiFallback && isFresh(geminiFallback.geminiQuota.fetchedAt, nowMilliseconds())) return geminiFallback;
   if (identityChanged) throw new Error('Current Codex account identity changed during shared quota read');
   if (!initial) throw new Error('Current Codex account identity is unavailable');
   throw new Error('No fresh, valid Monitor quota snapshot is available');

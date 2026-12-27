@@ -108,6 +108,11 @@ function createBadgeDocument(height = 270) {
     }
     remove() {
       if (!this.parentElement) return;
+      if (this.contains(document.activeElement)) {
+        const focused = document.activeElement;
+        document.activeElement = document.body;
+        focused.dispatch('blur');
+      }
       const siblings = this.parentElement.childNodes;
       const index = siblings.indexOf(this);
       if (index >= 0) siblings.splice(index, 1);
@@ -138,6 +143,21 @@ function createBadgeDocument(height = 270) {
     }
     dispatch(name, event = {}) {
       for (const callback of this.listeners.get(name) ?? []) callback({ target: this, key: '', ...event });
+    }
+    focus() {
+      if (document.activeElement === this) return;
+      const previous = document.activeElement;
+      document.activeElement = this;
+      previous?.dispatch('blur');
+      this.dispatch('focus');
+    }
+    matches(selector) {
+      if (selector === '.h-toolbar.px-row-x') {
+        const classes = this.className.split(/\s+/);
+        return classes.includes('h-toolbar') && classes.includes('px-row-x');
+      }
+      return selector === 'nav[data-app-navigation-rail]' && this.tagName === 'NAV' &&
+        this.hasAttribute('data-app-navigation-rail');
     }
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
     querySelectorAll(selector) {
@@ -195,6 +215,7 @@ function createBadgeDocument(height = 270) {
   document.documentElement = html;
   document.head = head;
   document.body = body;
+  document.activeElement = body;
   const rail = document.createElement('nav');
   rail.setAttribute('data-app-navigation-rail', 'true');
   const list = document.createElement('div');
@@ -216,6 +237,7 @@ function fakeClock() {
     Date: class extends Date { static now() { return now; } },
     setTimeout(fn, delay) { timers.set(++nextId, { fn, at: now + delay }); return nextId; },
     clearTimeout(id) { timers.delete(id); },
+    pendingCount() { return timers.size; },
     advance(delay) {
       const target = now + delay;
       while (true) {
@@ -234,16 +256,39 @@ function fakeClock() {
 function createBadgeRuntime(height = 270, clock) {
   const { document, rail, footer, help } = createBadgeDocument(height);
   const window = { addEventListener() {}, removeEventListener() {} };
-  class Observer { observe() {} unobserve() {} disconnect() {} }
+  const observers = {};
+  function observerFor(name) {
+    return class {
+      constructor(callback) {
+        this.callback = callback;
+        this.targets = new Map();
+        observers[name] = this;
+      }
+      observe(target, options) { this.targets.set(target, options); }
+      unobserve(target) { this.targets.delete(target); }
+      disconnect() { this.targets.clear(); }
+      emit(records) {
+        const filtered = records.filter(record => {
+          if (name === 'resize') return this.targets.has(record.target);
+          return [...this.targets].some(([root, options]) => {
+            if (root !== record.target && !(options.subtree && root.contains(record.target))) return false;
+            return options[record.type] && (record.type !== 'attributes' ||
+              options.attributeFilter.includes(record.attributeName));
+          });
+        });
+        if (filtered.length) this.callback(filtered);
+      }
+    };
+  }
   const sandbox = {
     window, document, innerWidth: 320, innerHeight: height,
     getComputedStyle: element => ({ visibility: 'visible', position: element.style.position ?? 'static', display: 'inline' }),
-    MutationObserver: Observer, ResizeObserver: Observer,
+    MutationObserver: observerFor('mutation'), ResizeObserver: observerFor('resize'),
     NodeFilter: { SHOW_TEXT: 4 },
     setTimeout: (fn, delay) => setTimeout(fn, delay).unref(), clearTimeout, ...clock
   };
   vm.runInNewContext(`(${agent.installUsageBadge.toString()})(${agent.presentQuota.toString()}, ${agent.UI_VERSIONS.badge})`, sandbox);
-  return { ...sandbox, rail, footer, help, badge: document.querySelectorAll('#codex-usage-badge')[0] };
+  return { ...sandbox, rail, footer, help, observers, badge: document.querySelectorAll('#codex-usage-badge')[0] };
 }
 
 const codexPlus = {
@@ -366,6 +411,82 @@ test('Skydive footer preserves both native buttons and only mounts once', () => 
   assert.deepEqual(slot.children, [badge, ring, skydive]);
   assert.equal(api.status().placed, true);
   api.destroy();
+  assert.deepEqual(slot.children, [ring, skydive]);
+});
+
+test('moves one connected badge at the toolbar size threshold and after a class change', () => {
+  const clock = fakeClock();
+  const { document, window, badge, rail, footer, observers } = createBadgeRuntime(270, clock);
+  const api = window.__codexUsageBadge;
+  const toolbar = document.createElement('div');
+  toolbar.className = 'h-toolbar px-row-x';
+  let width = 284;
+  toolbar.getBoundingClientRect = () => ({ width, height: 46 });
+  const slot = document.createElement('div');
+  slot.className = 'items-center gap-1';
+  const ring = document.createElement('button');
+  const skydive = document.createElement('button');
+  let clicks = 0;
+  skydive.addEventListener('click', () => { clicks++; });
+  slot.append(ring, skydive);
+  toolbar.append(slot);
+  document.body.append(toolbar);
+
+  observers.mutation.emit([{ type: 'childList', target: document.body, addedNodes: [toolbar], removedNodes: [] }]);
+  clock.advance(100);
+  assert.deepEqual(slot.children, [badge, ring, skydive]);
+  assert.equal(observers.resize.targets.has(toolbar), true);
+  skydive.focus();
+
+  width = 184;
+  observers.resize.emit([{ target: toolbar }]);
+  observers.resize.emit([{ target: toolbar }]);
+  assert.equal(clock.pendingCount(), 1);
+  clock.advance(100);
+  assert.equal(badge.parentElement, rail);
+  assert.equal(badge.nextElementSibling, footer);
+  assert.deepEqual(slot.children, [ring, skydive]);
+  assert.equal(document.activeElement, skydive);
+  assert.equal(document.querySelectorAll('#codex-usage-badge').length, 1);
+  skydive.dispatch('click');
+  assert.equal(clicks, 1);
+
+  observers.mutation.emit([
+    { type: 'childList', target: slot, addedNodes: [], removedNodes: [badge] },
+    { type: 'childList', target: rail, addedNodes: [badge], removedNodes: [] },
+    { type: 'attributes', target: badge, attributeName: 'style' }
+  ]);
+  observers.resize.emit([{ target: toolbar }, { target: rail }]);
+  assert.equal(clock.pendingCount(), 0);
+
+  badge.focus();
+  badge.dispatch('keydown', { key: 'Escape' });
+  width = 185;
+  observers.resize.emit([{ target: toolbar }]);
+  clock.advance(100);
+  assert.deepEqual(slot.children, [badge, ring, skydive]);
+  assert.equal(document.activeElement, badge);
+  assert.equal(document.querySelectorAll('#codex-usage-tooltip')[0].hidden, true);
+  assert.equal(document.querySelectorAll('#codex-usage-badge').length, 1);
+
+  toolbar.className = 'h-toolbar';
+  observers.mutation.emit([{ type: 'attributes', target: toolbar, attributeName: 'class' }]);
+  clock.advance(100);
+  assert.equal(badge.parentElement, rail);
+  assert.equal(observers.resize.targets.has(toolbar), false);
+  toolbar.className = 'h-toolbar px-row-x';
+  observers.mutation.emit([{ type: 'attributes', target: toolbar, attributeName: 'class' }]);
+  clock.advance(100);
+  assert.deepEqual(slot.children, [badge, ring, skydive]);
+
+  width = 180;
+  observers.resize.emit([{ target: toolbar }]);
+  assert.equal(clock.pendingCount(), 1);
+  api.destroy();
+  assert.equal(clock.pendingCount(), 0);
+  assert.equal(observers.mutation.targets.size, 0);
+  assert.equal(observers.resize.targets.size, 0);
+  assert.equal(document.querySelectorAll('#codex-usage-badge').length, 0);
   assert.deepEqual(slot.children, [ring, skydive]);
 });
 

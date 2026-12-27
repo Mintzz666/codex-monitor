@@ -9,7 +9,9 @@ extension UsageViewModel {
       guard let meter = ProviderPolicy.salient(list, at: now) else {
         return label + (busy ? " …" : " —")
       }
-      let partial = list.contains { $0.current(at: now) == nil } && meter.current(at: now) != nil
+      let partial =
+        (list.contains { $0.current(at: now) == nil }
+          || (meter.provider == .codex && codexHasMissingWindow)) && meter.current(at: now) != nil
       let window = meter.isWeekly && list.count == 1 ? "" : meter.compactLabel
       let percent = QuotaFormat.percent(meter.current(at: now))
       return label + window + " " + percent + (partial ? "·" : "")

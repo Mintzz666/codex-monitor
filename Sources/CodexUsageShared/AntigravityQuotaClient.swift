@@ -191,7 +191,9 @@ public struct AntigravityQuotaClient: Sendable {
     self.cliTimeout = cliTimeout
   }
 
-  public func fetch(antigravityBundle: URL) async throws -> GeminiQuotaSnapshot {
+  public func fetch(antigravityBundle: URL) async throws
+    -> (quota: GeminiQuotaSnapshot, hubGeneration: String?)
+  {
     try Task.checkCancellation()
     guard hubTimeout > 0, hubTimeout.isFinite else { throw Failure.unreadableQuota }
     let deadline = ProcessInfo.processInfo.systemUptime + hubTimeout
@@ -204,7 +206,7 @@ public struct AntigravityQuotaClient: Sendable {
         options: [.skipsHiddenFiles]
       )) ?? []
     let executableDirectory = antigravityBundle.resolvingSymlinksInPath().path + "/Contents/"
-    let hubs = try files.compactMap { file -> (Hub, Date)? in
+    let hubs = try files.compactMap { file -> (hub: Hub, generation: String?, modified: Date)? in
       try Task.checkCancellation()
       guard ProcessInfo.processInfo.systemUptime < deadline else {
         throw Failure.unreadableQuota
@@ -225,28 +227,43 @@ public struct AntigravityQuotaClient: Sendable {
         hub.csrfToken.unicodeScalars.allSatisfy({ (33...126).contains($0.value) })
       else { return nil }
 
+      let generation = Self.processGeneration(for: hub.pid)
       var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
       guard proc_pidpath(hub.pid, &path, UInt32(path.count)) > 0,
         String(cString: path).hasPrefix(executableDirectory)
       else { return nil }
-      return (hub, attributes.contentModificationDate ?? .distantPast)
-    }.sorted { $0.1 > $1.1 }
+      return (hub, generation, attributes.contentModificationDate ?? .distantPast)
+    }.sorted { $0.modified > $1.modified }
 
     guard !hubs.isEmpty else { throw Failure.noLocalHub }
-    for (index, (hub, _)) in hubs.enumerated() {
+    for (index, candidate) in hubs.enumerated() {
       try Task.checkCancellation()
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
       guard remaining > 0 else { break }
       let attemptTimeout = min(5, remaining / Double(hubs.count - index))
       do {
-        let quota = try await read(hub, timeout: attemptTimeout)
+        let quota = try await read(candidate.hub, timeout: attemptTimeout)
         try Task.checkCancellation()
-        return quota
+        // A hub can exit or its PID can be reused while trying candidates.
+        guard let generation = candidate.generation,
+          let currentGeneration = Self.processGeneration(for: candidate.hub.pid)
+        else { return (quota, nil) }
+        guard generation == currentGeneration else { continue }
+        return (quota, generation)
       } catch {
         try Task.checkCancellation()
       }
     }
     throw Failure.unreadableQuota
+  }
+
+  private static func processGeneration(for pid: Int32) -> String? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+      info.pbi_pid == UInt32(pid), info.pbi_start_tvsec > 0
+    else { return nil }
+    return "\(pid)-\(info.pbi_start_tvsec)-\(info.pbi_start_tvusec)"
   }
 
   public func fetchFromCLI(executable: URL) async throws -> GeminiQuotaSnapshot {

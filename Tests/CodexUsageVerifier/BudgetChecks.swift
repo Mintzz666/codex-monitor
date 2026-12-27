@@ -13,6 +13,7 @@ enum BudgetChecks {
     try resetIdentityAndJitter()
     try individualAlerts()
     try planning()
+    try planDeadlineEvidence()
     try persistenceReplay()
   }
 
@@ -275,6 +276,60 @@ enum BudgetChecks {
     let moved = changed.observe(
       reading(5, 95, reset: 55), at: time(5), plan: changedPlan, settings: settings)
     try require(moved.events.first?.planStatus == .windowChanged, "计划不会读入已变化的窗口周期")
+  }
+
+  private static func planDeadlineEvidence() throws {
+    let settings = BudgetAlertSettings(enabled: [.verifiedReset, .planEnded])
+    var monitor = BudgetMonitor(key: key)
+    _ = monitor.observe(reading(0, 80, reset: 70), at: time(0), settings: quiet)
+    let plan = try requireValue(
+      monitor.makePlan(at: time(0), targetAt: time(10), reservePercent: 25, mode: .reserve),
+      "手选截止早于原定重置")
+    _ = monitor.observe(reading(9, 51, reset: 70), at: time(9), plan: plan, settings: settings)
+    for next in [
+      reading(11, 100, reset: 500), reading(9.5, 100, reset: 500), reading(11, 100, reset: nil),
+      reading(9.5, 51, reset: 70),
+    ] {
+      var uncertain = monitor
+      let end = uncertain.observe(next, at: time(11), plan: plan, settings: settings)
+      try require(
+        end.report.plan?.status == .endedUnverified && end.report.plan?.consumedPercent == nil,
+        "新窗切换时刻不明、重置信息缺失或读数未覆盖截止时，计划结果待核实")
+      try require(
+        end.events.map(\.kind) == [.planEnded] && end.events[0].remainingPercent == nil,
+        "结果待核实的结束提醒无余额")
+    }
+    let sameCycle = monitor.observe(
+      reading(11, 50, reset: 70), at: time(11), plan: plan, settings: settings)
+    try require(
+      sameCycle.events.first?.planStatus == .completed
+        && sameCycle.events.first?.remainingPercent == 51,
+      "同窗口覆盖手选截止时可以采用截止前读数")
+
+    var resetting = BudgetMonitor(key: key)
+    _ = resetting.observe(reading(0, 80, reset: 10), at: time(0), settings: quiet)
+    let resetPlan = try requireValue(
+      resetting.makePlan(at: time(0), targetAt: time(5), reservePercent: 25, mode: .useUntilReset),
+      "按已知重置边界截止")
+    _ = resetting.observe(
+      reading(9, 7.4, reset: 10), at: time(9), plan: resetPlan, settings: settings)
+    var missingReset = resetting
+    _ = missingReset.observe(
+      reading(9.5, 7, reset: nil), at: time(9.5), plan: resetPlan, settings: settings)
+    let nextCycle = reading(11, 100, reset: 500)
+    let resetEnd = resetting.observe(nextCycle, at: time(11), plan: resetPlan, settings: settings)
+    try require(
+      resetEnd.events.map(\.kind) == [.verifiedReset, .planEnded]
+        && resetEnd.events.map(\.remainingPercent) == [100, 7.4]
+        && resetEnd.events.last?.planStatus == .completedBelowReserve,
+      "已知重置边界截止时，新窗恢复与低于保留线分别携带各自余额")
+    let missingEnd = missingReset.observe(
+      nextCycle, at: time(11), plan: resetPlan, settings: settings)
+    try require(
+      missingEnd.events.map(\.kind) == [.planEnded]
+        && missingEnd.events.first?.planStatus == .endedUnverified
+        && missingEnd.events.first?.remainingPercent == nil,
+      "换窗前的读数缺失重置信息时，旧窗余额无法核实")
   }
 
   private static func persistenceReplay() throws {

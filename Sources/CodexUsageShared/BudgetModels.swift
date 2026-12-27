@@ -67,6 +67,8 @@ public enum BudgetPlanStatus: String, Codable, Sendable {
   case completedBelowReserve
   case endedUnverified
   case windowChanged
+
+  var isVerifiedOutcome: Bool { self == .completed || self == .completedBelowReserve }
 }
 
 public enum BudgetPlanRisk: String, Sendable {
@@ -115,6 +117,7 @@ public struct BudgetAlertEvent: Equatable, Sendable {
   public let kind: BudgetAlertKind
   public let key: BudgetKey
   public let occurredAt: Date
+  /// For plan endings, the verified closing balance. Other events carry the current balance.
   public let remainingPercent: Double?
   public let relatedAt: Date?
   public let planStatus: BudgetPlanStatus?

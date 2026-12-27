@@ -658,3 +658,82 @@ test('offline bridge reader skips a malformed port before finding the v2 answer'
   assert.deepEqual(ports, [1234, 1235]);
   assert.equal(snapshot.geminiQuota.fiveHour.remainingPercent, 0);
 });
+
+test('prefers the whole same-account Codex packet over a Gemini-only Monitor', async t => {
+  const home = createCodexHome();
+  t.after(home.cleanup);
+  home.writeAuth('account-selection');
+  const snapshot = sharedSnapshot(home.home, 'account-selection');
+  const first = await createServer(versionTwo(null, fixtureGemini(), { languageCode: 'en', usesLocalTime: true }));
+  t.after(first.close);
+  const wrongAccount = await createServer(versionTwo(sharedSnapshot(home.home, 'other-account'), fixtureGemini()));
+  t.after(wrongAccount.close);
+  const last = await createServer(versionTwo(snapshot, null, { languageCode: 'zh-Hans' }));
+  t.after(last.close);
+
+  const result = await readSharedQuota({
+    environment: home.environment,
+    ports: [first.port, wrongAccount.port, last.port],
+    timeoutMs: 200,
+    now: () => NOW
+  });
+
+  assert.deepEqual([first.state.calls, wrongAccount.state.calls, last.state.calls], [1, 1, 1]);
+  assert.equal(result.rateLimits.primary.usedPercent, 32);
+  assert.equal(result.languageCode, 'zh-Hans');
+  assert.equal(result.usesLocalTime, false);
+  assert.equal(result.geminiQuota, null);
+});
+
+test('returns the first usable packet immediately when Codex is valid or identity is unavailable', async () => {
+  const identity = { canonicalCodexHome: '/fixture/codex', accountId: 'account-selection' };
+  const snapshot = sharedSnapshot(identity.canonicalCodexHome, identity.accountId, {
+    fingerprint: fingerprintForIdentity(identity.canonicalCodexHome, identity.accountId)
+  });
+  for (const currentIdentity of [identity, null]) {
+    const result = await readSharedQuota({
+      ports: [1234, 1235],
+      resolveIdentity: () => currentIdentity,
+      now: () => NOW,
+      readPayload: async port => {
+        assert.equal(port, 1234);
+        return versionTwo(snapshot, fixtureGemini());
+      }
+    });
+    assert.equal(result.snapshotUpdatedAt, currentIdentity ? NOW : undefined);
+  }
+});
+
+test('keeps Gemini-only during a later account switch and checks fallback freshness after a timeout', async () => {
+  const identity = { canonicalCodexHome: '/fixture/codex', accountId: 'account-selection' };
+  let currentIdentity = identity;
+  let now = NOW;
+  const gemini = fixtureGemini(NOW / 1000 - COCOA_EPOCH_OFFSET_SECONDS - 149.5);
+  const options = {
+    ports: [1234, 1235],
+    resolveIdentity: () => currentIdentity,
+    now: () => now,
+    readPayload: async port => {
+      if (port === 1234) return versionTwo(null, gemini, { languageCode: 'en' });
+      currentIdentity = { ...identity, accountId: 'switched-account' };
+      const snapshot = sharedSnapshot(identity.canonicalCodexHome, currentIdentity.accountId, {
+        fingerprint: fingerprintForIdentity(identity.canonicalCodexHome, currentIdentity.accountId)
+      });
+      return versionTwo(snapshot, fixtureGemini());
+    }
+  };
+  const fallback = await readSharedQuota(options);
+  assert.equal(fallback.snapshotUpdatedAt, undefined);
+  assert.equal(fallback.languageCode, 'en');
+  assert.equal(fallback.geminiQuota.fetchedAt, NOW - 149_500);
+
+  currentIdentity = identity;
+  await assert.rejects(readSharedQuota({
+    ...options,
+    readPayload: async port => {
+      if (port === 1234) return versionTwo(null, gemini);
+      now += 750;
+      return null;
+    }
+  }), /No fresh, valid Monitor quota snapshot/);
+});

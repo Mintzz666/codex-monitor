@@ -265,10 +265,13 @@ class AppServerClient extends require('node:events').EventEmitter {
   }
 }
 
-const UI_VERSIONS = Object.freeze({ badge: 53, projectColors: 5, threadTokens: 15 });
+const UI_VERSIONS = Object.freeze({ badge: 54, projectColors: 5, threadTokens: 15 });
 
 function installUsageBadge(presentQuota, VERSION) {
   const KEY = '__codexUsageBadge';
+  const toolbarSelector = '.h-toolbar.px-row-x';
+  const slotSelector = toolbarSelector + ' > .items-center.gap-1:is(.pe-row-x, :last-child:has(button))';
+  const railSelector = 'nav[data-app-navigation-rail]';
   if (window[KEY]?.version === VERSION) {
     window[KEY].place();
     return;
@@ -499,6 +502,7 @@ function installUsageBadge(presentQuota, VERSION) {
   let hoverTimer = null;
   let rail = null;
   let footerSlot = null;
+  let placementBoxes = new Map();
   let disposed = false;
   let freshnessTimer;
   // Set a deadline for the next reset, expiry or credit transition in this renderer.
@@ -658,14 +662,19 @@ function installUsageBadge(presentQuota, VERSION) {
     }
     if (tooltip.textContent !== value.title) tooltip.textContent = value.title;
   }
-  function place() {
-    if (disposed || !document.body) return;
-    if (!style.isConnected) (document.head ?? document.documentElement).appendChild(style);
-    if (!tooltip.isConnected) document.body.appendChild(tooltip);
+  function insertBadge(parent, before) {
+    const focused = document.activeElement === badge;
+    const tooltipWasOpen = !tooltip.hidden;
+    parent.insertBefore(badge, before);
+    if (focused && document.activeElement !== badge) {
+      badge.focus({ preventScroll: true });
+      if (!tooltipWasOpen) hideTooltip();
+    }
+  }
+  function placeInHost(slots, rails) {
     // Skydive shares the trailing controls with Codex and drops the old padding class.
     // Insert a sibling so its button keeps its original focus and click targets.
-    const slot = [...document.querySelectorAll('.h-toolbar.px-row-x > .items-center.gap-1:is(.pe-row-x, :last-child:has(button))')]
-      .find(el => visible(el.parentElement) && el.parentElement.getBoundingClientRect().width >= 185);
+    const slot = slots.find(el => visible(el.parentElement) && el.parentElement.getBoundingClientRect().width >= 185);
     if (slot) {
       if (footerSlot !== slot) {
         footerSlot = slot;
@@ -674,7 +683,7 @@ function installUsageBadge(presentQuota, VERSION) {
         render();
       }
       badge.hidden = false;
-      if (slot.children[0] !== badge) slot.insertBefore(badge, slot.children[0] ?? null);
+      if (slot.children[0] !== badge) insertBadge(slot, slot.children[0] ?? null);
       if (!tooltip.hidden) positionTooltip();
       return;
     }
@@ -684,12 +693,7 @@ function installUsageBadge(presentQuota, VERSION) {
       footerPanel.remove();
       render();
     }
-    const nextRail = [...document.querySelectorAll('nav[data-app-navigation-rail]')].find(visible);
-    if (rail !== nextRail) {
-      if (rail) resizeObserver.unobserve(rail);
-      rail = nextRail ?? null;
-      if (rail) resizeObserver.observe(rail);
-    }
+    rail = rails.find(visible) ?? null;
     // The current app places its help/profile footer after the flexible navigation list.
     // Own a sibling before that footer; do not reparent any React-owned elements.
     const footer = rail && [...rail.children].filter(el => el !== badge && visible(el) && getComputedStyle(el).position !== 'absolute').at(-1);
@@ -699,18 +703,57 @@ function installUsageBadge(presentQuota, VERSION) {
       return;
     }
     badge.hidden = false;
-    if (badge.parentElement !== rail || badge.nextElementSibling !== footer) rail.insertBefore(badge, footer);
+    if (badge.parentElement !== rail || badge.nextElementSibling !== footer) insertBadge(rail, footer);
     if (!tooltip.hidden) positionTooltip();
+  }
+  function place() {
+    if (disposed || !document.body) return;
+    if (!style.isConnected) (document.head ?? document.documentElement).appendChild(style);
+    if (!tooltip.isConnected) document.body.appendChild(tooltip);
+    const slots = [...document.querySelectorAll(slotSelector)];
+    const rails = [...document.querySelectorAll(railSelector)];
+    placeInHost(slots, rails);
+
+    // Watch narrow candidates too. Record sizes after moving our own badge.
+    const targets = new Set([...slots.map(slot => slot.parentElement), ...rails]);
+    const boxes = new Map();
+    for (const target of targets) {
+      boxes.set(target, target.getBoundingClientRect());
+      if (!placementBoxes.has(target)) resizeObserver.observe(target, { box: 'border-box' });
+    }
+    for (const target of placementBoxes.keys()) {
+      if (!boxes.has(target)) resizeObserver.unobserve(target);
+    }
+    placementBoxes = boxes;
   }
   function schedulePlacement() {
     if (disposed || placementTimer !== null) return;
     placementTimer = setTimeout(() => { placementTimer = null; place(); }, 100);
   }
   const observer = new MutationObserver(records => {
-    if (records.some(r => !badge.contains(r.target) && !tooltip.contains(r.target) && r.target !== style)) schedulePlacement();
+    if (records.some(({ target, type, addedNodes, removedNodes }) => {
+      if (badge.contains(target) || tooltip.contains(target) || style.contains(target)) return false;
+      if (type === 'attributes') {
+        return target.matches(toolbarSelector) || target.matches(railSelector) ||
+          target.parentElement?.matches(toolbarSelector) || placementBoxes.has(target.parentElement) ||
+          [...placementBoxes.keys()].some(host => target.contains(host));
+      }
+      return [...addedNodes, ...removedNodes].some(node =>
+        (node !== badge && node !== tooltip && node !== style) || !node.isConnected);
+    })) schedulePlacement();
   });
-  const resizeObserver = new ResizeObserver(schedulePlacement);
-  observer.observe(document.documentElement, { childList: true, subtree: true });
+  const resizeObserver = new ResizeObserver(entries => {
+    if (entries.some(({ target }) => {
+      const previous = placementBoxes.get(target);
+      if (!previous) return false;
+      const { width, height } = target.getBoundingClientRect();
+      return width !== previous.width || height !== previous.height;
+    })) schedulePlacement();
+  });
+  observer.observe(document.documentElement, {
+    childList: true, subtree: true, attributes: true,
+    attributeFilter: ['class', 'style', 'hidden', 'data-app-navigation-rail']
+  });
   badge.addEventListener('mouseenter', scheduleTooltip);
   badge.addEventListener('mouseleave', hideTooltip);
   badge.addEventListener('focus', showTooltip);
@@ -744,6 +787,7 @@ function installUsageBadge(presentQuota, VERSION) {
       disposed = true;
       observer.disconnect();
       resizeObserver.disconnect();
+      placementBoxes.clear();
       clearTimeout(placementTimer);
       clearTimeout(freshnessTimer);
       hideTooltip();

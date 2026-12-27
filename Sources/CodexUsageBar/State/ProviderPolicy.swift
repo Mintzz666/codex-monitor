@@ -55,6 +55,7 @@ struct GeminiSource: Equatable {
   let name: String
   let generation: String
   let usesCLI: Bool
+  var supportsHistory = true
 }
 
 struct GeminiObservation {
@@ -77,15 +78,13 @@ enum GeminiReader {
         let app = NSRunningApplication.runningApplications(withBundleIdentifier: id)
           .first(where: { !$0.isTerminated }), let bundle = app.bundleURL
       else { continue }
-      if let quota = try? await client.fetch(antigravityBundle: bundle),
+      if let reading = try? await client.fetch(antigravityBundle: bundle),
         !Task.isCancelled, !app.isTerminated
       {
-        let source = GeminiSource(
-          name: id == antigravity ? "Antigravity" : "Gemini Mac",
-          generation:
-            "\(id)-\(app.processIdentifier)-\(app.launchDate?.timeIntervalSince1970 ?? 0)",
-          usesCLI: false)
-        return GeminiObservation(source: source, quota: quota)
+        let source = hubSource(
+          bundleIdentifier: id, appPID: app.processIdentifier, appLaunchDate: app.launchDate,
+          hubGeneration: reading.hubGeneration)
+        return GeminiObservation(source: source, quota: reading.quota)
       }
     }
     guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline,
@@ -97,6 +96,19 @@ enum GeminiReader {
     return GeminiObservation(
       source: GeminiSource(name: "Gemini CLI", generation: "gemini-cli", usesCLI: true),
       quota: quota)
+  }
+
+  static func hubSource(
+    bundleIdentifier: String, appPID: Int32, appLaunchDate: Date?, hubGeneration: String?
+  ) -> GeminiSource {
+    // A successful quota without a verified process generation is useful for
+    // display, but cannot safely continue a previous observation or plan.
+    let hub = hubGeneration.map { "hub-\($0)" } ?? "unverified-hub-\(UUID())"
+    return GeminiSource(
+      name: bundleIdentifier == antigravity ? "Antigravity" : "Gemini Mac",
+      generation:
+        "\(bundleIdentifier)-\(appPID)-\(appLaunchDate?.timeIntervalSince1970 ?? 0)-\(hub)",
+      usesCLI: false, supportsHistory: hubGeneration != nil)
   }
 }
 

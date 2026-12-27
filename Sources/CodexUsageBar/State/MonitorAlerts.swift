@@ -61,8 +61,14 @@ struct AlertMessage: Identifiable, Equatable {
           details.append(clock.format(expiry, "M/d HH:mm") + " " + clock.label(language))
         }
       }
-      if let remaining = first.remainingPercent, first.kind != .unavailable {
-        details.append(language.choose("剩余 ", "Remaining ") + QuotaFormat.percent(remaining))
+      let ending = batch.first { $0.kind == .planEnded }
+      let balance = ending ?? batch.first { $0.kind != .unavailable && $0.remainingPercent != nil }
+      if let remaining = balance?.remainingPercent {
+        let label =
+          ending == nil
+          ? language.choose("剩余 ", "Remaining ")
+          : language.choose("临近截止剩余 ", "Remaining near deadline ")
+        details.append(label + QuotaFormat.percent(remaining))
       }
       let slot =
         key.window == "weekly"
