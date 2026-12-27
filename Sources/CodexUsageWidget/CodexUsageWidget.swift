@@ -315,7 +315,8 @@ struct UsageWidgetView: View {
           }
         }
         .chartXAxis {
-          AxisMarks(preset: .aligned, position: .bottom, values: Array(chart.dates.indices)) { value in
+          AxisMarks(preset: .aligned, position: .bottom, values: Array(chart.dates.indices)) {
+            value in
             AxisValueLabel(centered: false, anchor: .top, collisionResolution: .disabled) {
               if let index = value.as(Int.self), chart.dates.indices.contains(index) {
                 Text(shortDate(chart.dates[index]))
