@@ -32,8 +32,7 @@ public enum MonitorClock: String, Codable, CaseIterable, Sendable {
   }()
 
   public func format(_ date: Date, _ pattern: String, language: AppLanguage = .english) -> String {
-    let key =
-      (rawValue + "/" + zone.identifier + "/" + language.rawValue + "/" + pattern) as NSString
+    let key = "\(rawValue)/\(zone.identifier)/\(language.rawValue)/\(pattern)" as NSString
     if let cached = Self.formatters.object(forKey: key) {
       return cached.string(from: date)
     }
