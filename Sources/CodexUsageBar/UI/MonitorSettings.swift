@@ -108,8 +108,9 @@ extension UsageMenuView {
       return language.choose("仅显示 Codex 余量最低的窗口。", "Shows the lowest Codex balance.")
     case .dual:
       return language.choose(
-        "C 和 G 各显示最低余额，末尾圆点表示读数不全。",
-        "C and G show each service’s lowest balance. A dot marks an incomplete reading.")
+        "依次显示 Codex 和 Gemini 的周剩余额度。缺少有效周数据时显示 —。",
+        "Codex and Gemini show weekly balances, in that order. A dash means no current weekly reading."
+      )
     case .monitor:
       return language.choose(
         "跟随预算窗口，显示余额及近期每小时消耗的百分点。", "Follows your budget with balance and recent pace in pp/h.")

@@ -11,6 +11,7 @@ final class StatusBarController: NSObject {
   private let popover = NSPopover()
   private var measuredHeight: CGFloat = 0
   private var cancellables = Set<AnyCancellable>()
+  private var displayedWeeks: WeeklyMenuValues?
 
   init(viewModel: UsageViewModel, badgeIntegrationModel: BadgeIntegrationViewModel) {
     self.viewModel = viewModel
@@ -106,14 +107,34 @@ final class StatusBarController: NSObject {
 
   private func updateStatusButton() {
     guard let button = statusItem.button else { return }
-    button.title = " \(viewModel.menuBarText)"
-    let status = viewModel.handoffText(at: viewModel.now)
+    let time = viewModel.now
+    let text: String
+    if viewModel.menuStyle == .dual {
+      let values = viewModel.weeklyMenuValues(at: time)
+      if displayedWeeks != values {
+        button.title = ""
+        button.imagePosition = .imageOnly
+        button.image = WeeklyStatusArtwork.image(
+          codex: values.codex, gemini: values.gemini, codexMark: Self.statusImage)
+        displayedWeeks = values
+      }
+      text = values.accessibilityText(viewModel.displayLanguage)
+    } else {
+      if displayedWeeks != nil {
+        button.imagePosition = .imageLeading
+        button.image = Self.statusImage
+        displayedWeeks = nil
+      }
+      text = viewModel.menuBarText(at: time)
+      button.title = " \(text)"
+    }
+    let status = viewModel.handoffText(at: time)
     button.toolTip = status
-    button.appearsDisabled = !viewModel.allMeters.contains { $0.current(at: viewModel.now) != nil }
+    button.appearsDisabled = !viewModel.allMeters.contains { $0.current(at: time) != nil }
     button.setAccessibilityLabel(
       viewModel.displayLanguage.text(.menuBarAccessibility)
     )
-    button.setAccessibilityValue("\(viewModel.menuBarText) · \(status)")
+    button.setAccessibilityValue("\(text) · \(status)")
   }
 
   @objc private func togglePopover() {
@@ -150,6 +171,45 @@ final class StatusBarController: NSObject {
     image.isTemplate = true
     return image
   }()
+}
+
+@MainActor
+enum WeeklyStatusArtwork {
+  static func image(codex: String, gemini: String, codexMark: NSImage) -> NSImage {
+    let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+    let first = NSAttributedString(string: codex, attributes: attributes)
+    let second = NSAttributedString(string: gemini, attributes: attributes)
+    let firstX: CGFloat = 20
+    let starX = firstX + ceil(first.size().width) + 10
+    let secondX = starX + 18
+    let size = NSSize(width: secondX + ceil(second.size().width), height: 18)
+    let image = NSImage(size: size, flipped: false) { _ in
+      codexMark.draw(in: NSRect(x: 0, y: 1, width: 16, height: 16))
+      let x = starX
+      let y: CGFloat = 2
+      let side: CGFloat = 14
+      let mid = side / 2
+      let path = NSBezierPath()
+      func point(_ dx: CGFloat, _ dy: CGFloat) -> NSPoint { NSPoint(x: x + dx, y: y + dy) }
+      path.move(to: point(mid, side))
+      path.curve(
+        to: point(side, mid), controlPoint1: point(7.8, 9.8), controlPoint2: point(9.8, 7.8))
+      path.curve(to: point(mid, 0), controlPoint1: point(9.8, 6.2), controlPoint2: point(7.8, 4.2))
+      path.curve(to: point(0, mid), controlPoint1: point(6.2, 4.2), controlPoint2: point(4.2, 6.2))
+      path.curve(
+        to: point(mid, side), controlPoint1: point(4.2, 7.8), controlPoint2: point(6.2, 9.8))
+      path.close()
+      NSColor.black.setFill()
+      path.fill()
+      let yText = floor((size.height - first.size().height) / 2)
+      first.draw(at: NSPoint(x: firstX, y: yText))
+      second.draw(at: NSPoint(x: secondX, y: yText))
+      return true
+    }
+    image.isTemplate = true
+    return image
+  }
 }
 
 private struct PopoverHeightKey: PreferenceKey {

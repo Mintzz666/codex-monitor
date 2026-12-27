@@ -142,8 +142,8 @@ enum ProviderPolicy {
   }
 
   static func salient(_ meters: [QuotaMeter], at now: Date) -> QuotaMeter? {
-    // A missing or stale window isn't a healthy 100% window. Keep a visible
-    // annotation in the status label when another window is unknown.
+    // The compact and budget modes can follow the lowest current balance.
+    // The dual status item uses fixed weekly slots instead.
     let valid = meters.filter { $0.current(at: now) != nil }
     return valid.min { ($0.remaining ?? 101) < ($1.remaining ?? 101) } ?? meters.first
   }

@@ -1,7 +1,30 @@
 import CodexUsageShared
 import Foundation
 
+/// Dual mode has two fixed slots. Never let another duration stand in for a missing week.
+struct WeeklyMenuValues: Equatable {
+  let codex: String
+  let gemini: String
+
+  init(codex: [QuotaMeter], gemini: [QuotaMeter], at now: Date) {
+    func remaining(_ meters: [QuotaMeter]) -> String {
+      QuotaFormat.percent(meters.first(where: \.isWeekly)?.current(at: now))
+    }
+    self.codex = remaining(codex)
+    self.gemini = remaining(gemini)
+  }
+
+  func accessibilityText(_ language: AppLanguage) -> String {
+    let weekly = language.choose("周剩余", "weekly remaining")
+    return "Codex \(weekly) \(codex) · Gemini \(weekly) \(gemini)"
+  }
+}
+
 extension UsageViewModel {
+  func weeklyMenuValues(at now: Date) -> WeeklyMenuValues {
+    WeeklyMenuValues(codex: codexMeters, gemini: geminiMeters, at: now)
+  }
+
   var menuBarText: String { menuBarText(at: now) }
 
   func menuBarText(at now: Date) -> String {
@@ -44,8 +67,7 @@ extension UsageViewModel {
         return value + " · —/h"
       }
     }
-    return item("C", codexMeters, busy: isRefreshing) + "  "
-      + item("G", geminiMeters, busy: isGeminiRefreshing)
+    return menuStyle == .dual ? weeklyMenuValues(at: now).accessibilityText(displayLanguage) : "—"
   }
 
   func paceNumber(_ value: Double) -> String {

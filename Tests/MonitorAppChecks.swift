@@ -39,10 +39,39 @@ struct MonitorAppChecks {
     print("PASS \(label)")
   }
 
+  static func exerciseWeeklyMenu() {
+    let short = QuotaMeter(.codex, minutes: 300, remaining: 1, observedAt: base, resetsAt: nil)
+    let week = QuotaMeter(
+      .codex, minutes: 10080, remaining: 81, observedAt: base, resetsAt: base.addingTimeInterval(8))
+    let other = QuotaMeter(.gemini, minutes: 300, remaining: 0, observedAt: base, resetsAt: nil)
+    let low = QuotaMeter(.gemini, minutes: 10080, remaining: 7.33, observedAt: base, resetsAt: nil)
+    let pair = WeeklyMenuValues(codex: [short, week], gemini: [low, other], at: base)
+    check(pair.codex == "81%" && pair.gemini == "7.3%", "lower short quotas never displace weeks")
+    check(
+      pair.accessibilityText(.english)
+        == "Codex weekly remaining 81% · Gemini weekly remaining 7.3%",
+      "English VoiceOver has both names and durations")
+    let missing = WeeklyMenuValues(codex: [short], gemini: [other], at: base)
+    check(missing.codex == "—" && missing.gemini == "—", "short-only quotas leave two dashes")
+    let due = WeeklyMenuValues(codex: [week, short], gemini: [low], at: base.addingTimeInterval(8))
+    check(due.codex == "—" && due.gemini == "7.3%", "weekly reset clears only that slot")
+    let cached = QuotaMeter(
+      .codex, minutes: 10080, remaining: 75, observedAt: base, resetsAt: nil, cached: true)
+    let zero = QuotaMeter(.gemini, minutes: 10080, remaining: 0, observedAt: base, resetsAt: nil)
+    let stale = WeeklyMenuValues(codex: [cached], gemini: [zero], at: base)
+    check(stale.codex == "—" && stale.gemini == "0%", "unknown and real zero remain distinct")
+    let expired = WeeklyMenuValues(
+      codex: [week], gemini: [low], at: base.addingTimeInterval(QuotaState.lifetime + 1))
+    check(expired == missing, "expired readings clear both slots")
+  }
+
   static func exerciseModel() {
     let m = fixture()
     check(m.codexMeters.count == 1 && m.geminiMeters.count == 2, "independent windows")
-    check(m.menuBarText.contains("62%") && m.menuBarText.contains("8.6%"), "salient window")
+    check(
+      m.menuBarText == "Codex 周剩余 62% · Gemini 周剩余 8.6%",
+      "dual status names the weekly slots for VoiceOver")
+    exerciseWeeklyMenu()
     let text = m.handoffText(at: base)
     check(
       text.contains("SGT") && text.contains("16.0") && !text.contains("preview")
@@ -106,7 +135,9 @@ struct MonitorAppChecks {
         && data.geminiMeters.last?.state(at: base) == .pendingReset
         && data.geminiMeters.first?.state(at: base) == .current, "per-window reset")
     let partial = fixture("partial")
-    check(partial.menuBarText.contains("8.6%·"), "partial menu indicator")
+    check(
+      partial.weeklyMenuValues(at: base).gemini == "8.6%" && !partial.menuBarText.contains("%·"),
+      "missing five-hour window does not annotate a known week")
     let none = fixture("offline")
     check(
       !none.menuBarText.contains("%") && !none.handoffText(at: base).contains("%"),
@@ -631,7 +662,8 @@ extension MonitorAppChecks {
       "normalized Badge payload shares the prior cutoff")
     push(2, boundary: nil, includeShort: false)
     check(
-      model.menuBarText.contains("62%·"), "Codex dual to single preserves the partial indicator")
+      model.weeklyMenuValues(at: model.now).codex == "62%" && model.codexHasMissingWindow,
+      "dual to single preserves partial state without decorating the weekly value")
     push(11, boundary: nil)
     let later = model.allMeters.filter { $0.minutes == 300 }
     check(

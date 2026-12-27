@@ -8,7 +8,7 @@ struct UsageMenuView: View {
   static let releaseURL = URL(string: "https://github.com/Mintzz666/codex-monitor/releases/latest")!
   static let version =
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-    ?? ProcessInfo.processInfo.environment["CODEX_USAGE_BAR_DOCUMENTATION_VERSION"] ?? "1.8.0"
+    ?? ProcessInfo.processInfo.environment["CODEX_USAGE_BAR_DOCUMENTATION_VERSION"] ?? "1.8.1"
 
   @ObservedObject var viewModel: UsageViewModel
   @ObservedObject var badgeIntegrationModel: BadgeIntegrationViewModel
