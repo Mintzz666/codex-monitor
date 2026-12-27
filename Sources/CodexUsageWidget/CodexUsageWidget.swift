@@ -11,19 +11,57 @@ struct UsageTimelineEntry: TimelineEntry {
   let clock: MonitorClock
 
   func entries() -> [Self] {
-    let meters = QuotaMeter.codex(snapshot) + QuotaMeter.gemini(gemini)
-    let deadlines = Set(meters.flatMap { $0.deadlines(after: date) }).sorted()
+    let codexMeters = QuotaMeter.codex(snapshot)
+    let meters = codexMeters + QuotaMeter.gemini(gemini)
+    var deadlines = Set(meters.flatMap { $0.deadlines(after: date) })
+    if let midnight = clock.calendar.dateInterval(of: .day, for: date)?.end,
+      midnight > date, codexMeters.contains(where: { $0.current(at: midnight) != nil })
+    {
+      deadlines.insert(midnight)
+    }
     return [self]
-      + deadlines.map {
+      + deadlines.sorted().map {
         Self(date: $0, snapshot: snapshot, gemini: gemini, languageCode: languageCode, clock: clock)
       }
   }
 }
 
-private struct TokenChartPoint: Identifiable {
-  let index: Int
-  let bucket: SharedDailyTokenUsage
-  var id: Int { index }
+struct DailyTokenChartData {
+  struct Point: Identifiable {
+    let index: Int
+    let tokens: Int64
+    let segment: Int
+    var id: Int { index }
+  }
+
+  let dates: [String]
+  let points: [Point]
+  let todayTokens: Int64?
+
+  init(snapshot: SharedUsageSnapshot, date: Date, clock: MonitorClock) {
+    let calendar = clock.calendar
+    let today = calendar.startOfDay(for: date)
+    dates = (-6...0).compactMap { offset in
+      calendar.date(byAdding: .day, value: offset, to: today).map {
+        clock.format($0, "yyyy-MM-dd")
+      }
+    }
+    let buckets = Dictionary(
+      (snapshot.reportedDailyTokenUsage ?? []).map { ($0.startDate, $0.tokens) },
+      uniquingKeysWith: max)
+    todayTokens = dates.last.flatMap { buckets[$0] }
+
+    var segment = 0
+    var plotted: [Point] = []
+    for (index, day) in dates.enumerated() {
+      if let tokens = buckets[day] {
+        plotted.append(Point(index: index, tokens: tokens, segment: segment))
+      } else {
+        segment += 1
+      }
+    }
+    points = plotted
+  }
 }
 
 private struct UsageTimelineProvider: TimelineProvider {
@@ -134,14 +172,15 @@ struct UsageWidgetView: View {
         if large, let snapshot = entry.snapshot,
           QuotaMeter.codex(snapshot).contains(where: { $0.current(at: entry.date) != nil })
         {
+          let chart = DailyTokenChartData(snapshot: snapshot, date: entry.date, clock: entry.clock)
           Divider()
           HStack {
             Text(l.choose("Codex · 近 7 天 Token", "Codex · 7-day tokens")).font(
               .system(size: 11, weight: .semibold))
             Spacer()
-            Text(latestDailyTokenText(snapshot)).font(.caption.weight(.medium)).monospacedDigit()
+            Text(todayTokenText(chart)).font(.caption.weight(.medium)).monospacedDigit()
           }
-          tokenChart(snapshot).frame(minHeight: 42)
+          tokenChart(chart).frame(minHeight: 42)
           HStack {
             Text(planDisplayName(snapshot))
             Spacer()
@@ -222,24 +261,21 @@ struct UsageWidgetView: View {
     return planType.prefix(1).uppercased() + planType.dropFirst()
   }
 
-  private func tokenChart(_ snapshot: SharedUsageSnapshot) -> some View {
-    let buckets = Array((snapshot.dailyTokenUsage ?? []).suffix(7))
-    let points = buckets.enumerated().map {
-      TokenChartPoint(index: $0.offset, bucket: $0.element)
-    }
-    let maximum = Double(max(1, buckets.map(\.tokens).max() ?? 1))
+  private func tokenChart(_ chart: DailyTokenChartData) -> some View {
+    let maximum = Double(max(1, chart.points.map(\.tokens).max() ?? 1))
 
     return Group {
-      if buckets.isEmpty {
+      if chart.points.isEmpty {
         Text(language == .simplifiedChinese ? "暂无每日 Token 数据" : "No daily token data yet")
           .font(.caption)
           .foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
-        Chart(points) { point in
+        Chart(chart.points) { point in
           AreaMark(
             x: .value("Day", point.index),
-            y: .value("Tokens", Double(point.bucket.tokens))
+            y: .value("Tokens", Double(point.tokens)),
+            series: .value("Segment", point.segment)
           )
           .foregroundStyle(
             LinearGradient(
@@ -251,26 +287,27 @@ struct UsageWidgetView: View {
 
           LineMark(
             x: .value("Day", point.index),
-            y: .value("Tokens", Double(point.bucket.tokens))
+            y: .value("Tokens", Double(point.tokens)),
+            series: .value("Segment", point.segment)
           )
           .foregroundStyle(Color.accentColor)
           .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
 
           PointMark(
             x: .value("Day", point.index),
-            y: .value("Tokens", Double(point.bucket.tokens))
+            y: .value("Tokens", Double(point.tokens))
           )
           .foregroundStyle(Color.accentColor)
           .symbolSize(18)
         }
-        .chartXScale(domain: -0.38...(Double(buckets.count) - 0.62))
+        .chartXScale(domain: -0.38...(Double(chart.dates.count) - 0.62))
         .chartYScale(domain: 0...(maximum * 1.15))
         .chartYAxis {
           AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
             AxisGridLine()
               .foregroundStyle(.secondary.opacity(0.12))
             AxisValueLabel {
-              if let number = value.as(Double.self), let ticks = Int64(exactly: number.rounded()) {
+              if let number = value.as(Double.self), let ticks = Int64(exactly: number) {
                 Text(tokenText(ticks))
                   .font(.system(size: 7))
               }
@@ -278,10 +315,10 @@ struct UsageWidgetView: View {
           }
         }
         .chartXAxis {
-          AxisMarks(preset: .aligned, position: .bottom, values: Array(buckets.indices)) { value in
+          AxisMarks(preset: .aligned, position: .bottom, values: Array(chart.dates.indices)) { value in
             AxisValueLabel(centered: false, anchor: .top, collisionResolution: .disabled) {
-              if let index = value.as(Int.self), buckets.indices.contains(index) {
-                Text(shortDate(buckets[index].startDate))
+              if let index = value.as(Int.self), chart.dates.indices.contains(index) {
+                Text(shortDate(chart.dates[index]))
                   .font(.system(size: 8))
               }
             }
@@ -291,14 +328,9 @@ struct UsageWidgetView: View {
     }
   }
 
-  private func latestDailyTokenText(_ snapshot: SharedUsageSnapshot) -> String {
-    guard let bucket = snapshot.dailyTokenUsage?.last else { return "—" }
-    let day = String(bucket.startDate.prefix(10))
-    let label =
-      day == entry.clock.format(entry.date, "yyyy-MM-dd")
-      ? language.choose("今日", "Today")
-      : String(day.suffix(5)).replacingOccurrences(of: "-", with: "/")
-    return label + "  " + tokenText(bucket.tokens)
+  func todayTokenText(_ chart: DailyTokenChartData) -> String {
+    language.choose("今日", "Today") + "  "
+      + (chart.todayTokens.map(tokenText) ?? language.choose("待更新", "Pending"))
   }
 
   private func tokenText(_ tokens: Int64) -> String {

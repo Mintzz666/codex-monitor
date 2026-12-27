@@ -7,6 +7,11 @@ import Foundation
 struct CodexUsageVerifier {
   static func main() async {
     do {
+      if CommandLine.arguments.contains("--daily-token-checks") {
+        try verifyDailyTokenSeries()
+        try verifySharedDailyTokenUsage()
+        return
+      }
       try runUnitChecks()
       try verifyAntigravityQuotaDecoding()
       try await verifyAppServerCompatibility()
@@ -219,6 +224,7 @@ struct CodexUsageVerifier {
     try verifySharedUsageStore()
     try verifyAppLanguage()
     try verifyDailyTokenSeries()
+    try verifySharedDailyTokenUsage()
     try ResetRadarChecks.run()
   }
 
@@ -293,27 +299,76 @@ struct CodexUsageVerifier {
         .init(startDate: "2026-08-30", tokens: .max), .init(startDate: "2026-08-30", tokens: 1),
       ], timeZone: utc)
     try expect(large.last?.tokens == .max, "异常重复用量桶不会导致整数溢出")
-    let series = DailyTokenSeries.sevenDaysEnding(
-      on: today,
-      buckets: [
-        DailyTokenUsage(startDate: "2026-08-28", tokens: 120),
-        DailyTokenUsage(startDate: "2026-08-29", tokens: 200),
-        DailyTokenUsage(startDate: "2026-08-29", tokens: 30),
-      ],
-      timeZone: utc
+    let buckets: [DailyTokenUsage] = [
+      .init(startDate: "2026-08-23", tokens: 90),
+      .init(startDate: "2026-08-27", tokens: -2),
+      .init(startDate: "2026-08-28", tokens: 120),
+      .init(startDate: "2026-08-29", tokens: 200),
+      .init(startDate: "2026-08-29", tokens: 30),
+      .init(startDate: "2026-08-31", tokens: 0),
+    ]
+    let series = DailyTokenSeries.sevenDaysEnding(on: today, buckets: buckets, timeZone: utc)
+    try expect(
+      series.map(\.startDate) == ["2026-08-28", "2026-08-29"]
+        && series.map(\.tokens) == [120, 230]
+        && DailyTokenSeries.sevenDaysEnding(on: today, buckets: [], timeZone: utc).isEmpty,
+      "日用量合并重复桶，跳过缺失和异常日期，空响应没有数值"
     )
 
+    let boundary = calendar.date(
+      from: DateComponents(year: 2026, month: 8, day: 30, hour: 16)
+    )!
+    let singapore = TimeZone(identifier: "Asia/Singapore")!
+    let before = DailyTokenSeries.sevenDaysEnding(
+      on: boundary.addingTimeInterval(-1), buckets: buckets, timeZone: singapore)
+    let after = DailyTokenSeries.sevenDaysEnding(
+      on: boundary, buckets: buckets, timeZone: singapore)
     try expect(
-      series.count == 7
-        && series.first?.startDate == "2026-08-24"
-        && series.last?.startDate == "2026-08-30",
-      "菜单 Token 折线固定以今天结束"
+      before.last?.startDate == "2026-08-29"
+        && after.last == DailyTokenUsage(startDate: "2026-08-31", tokens: 0)
+        && DailyTokenSeries.sevenDaysEnding(
+          on: boundary, buckets: buckets, timeZone: utc) == before,
+      "显式零值保留，SGT 与 UTC 跨日独立且不会偏移提供方日期"
     )
+
+    let pacific = TimeZone(identifier: "America/Los_Angeles")!
+    calendar.timeZone = pacific
+    let spring = calendar.date(from: DateComponents(year: 2026, month: 3, day: 9))!
     try expect(
-      series[4].tokens == 120
-        && series[5].tokens == 230
-        && series[6].tokens == 0,
-      "菜单 Token 折线补齐缺失日期并合并重复桶"
+      DailyTokenSeries.sevenDayKeys(endingOn: spring, timeZone: pacific)
+        == (3...9).map { "2026-03-0\($0)" },
+      "本地时区跨夏令时仍保留七个自然日"
+    )
+  }
+
+  private static func verifySharedDailyTokenUsage() throws {
+    let legacyData = Data(
+      #"""
+      {"usedPercent":33,"updatedAt":0,"lifetimeTokens":99,"dailyTokenUsage":[
+        {"startDate":"2026-08-28","tokens":99},{"startDate":"2026-08-29","tokens":0}]}
+      """#.utf8)
+    let legacy = try JSONDecoder().decode(SharedUsageSnapshot.self, from: legacyData)
+    try expect(
+      legacy.dailyTokenUsageVersion == nil && legacy.dailyTokenUsage?.map(\.tokens) == [99, 0]
+        && legacy.reportedDailyTokenUsage?.map(\.tokens) == [99]
+        && legacy.withoutQuotaMetadata(cached: true).reportedDailyTokenUsage?.map(\.tokens) == [99]
+        && legacy.lifetimeTokens == 99,
+      "旧缓存可读取额度和历史正值，来源不明的零无效"
+    )
+
+    let current = SharedUsageSnapshot(
+      usedPercent: 33, resetsAt: nil, planType: nil, limitName: "codex",
+      updatedAt: legacy.updatedAt,
+      dailyTokenUsage: [
+        .init(startDate: "2026-08-28", tokens: -2),
+        .init(startDate: "2026-08-29", tokens: 0),
+      ],
+      dailyTokenUsageVersion: SharedUsageSnapshot.reportedDailyTokenUsageVersion)
+    let encoded = try JSONEncoder().encode(current.withoutQuotaMetadata())
+    let decoded = try JSONDecoder().decode(SharedUsageSnapshot.self, from: encoded)
+    try expect(
+      decoded.reportedDailyTokenUsage == [.init(startDate: "2026-08-29", tokens: 0)],
+      "小组件共享快照编码往返保留显式零并忽略无效负值"
     )
   }
 

@@ -184,7 +184,7 @@ public struct DailyTokenUsage: Sendable, Equatable, Identifiable {
 
   public init(startDate: String, tokens: Int64) {
     self.startDate = startDate
-    self.tokens = max(0, tokens)
+    self.tokens = tokens
   }
 
   public var id: String { startDate }
@@ -197,12 +197,18 @@ public enum DailyTokenSeries {
     timeZone: TimeZone = .current
   ) -> [DailyTokenUsage] {
     var valuesByDate: [String: Int64] = [:]
-    for bucket in buckets {
+    for bucket in buckets where bucket.tokens >= 0 {
       let current = valuesByDate[bucket.startDate, default: 0]
       let (sum, overflow) = current.addingReportingOverflow(bucket.tokens)
       valuesByDate[bucket.startDate] = overflow ? .max : sum
     }
 
+    return sevenDayKeys(endingOn: date, timeZone: timeZone).compactMap { key in
+      valuesByDate[key].map { DailyTokenUsage(startDate: key, tokens: $0) }
+    }
+  }
+
+  public static func sevenDayKeys(endingOn date: Date, timeZone: TimeZone) -> [String] {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = timeZone
 
@@ -212,11 +218,9 @@ public enum DailyTokenSeries {
     formatter.timeZone = timeZone
     formatter.dateFormat = "yyyy-MM-dd"
 
+    let today = calendar.startOfDay(for: date)
     return (-6...0).compactMap { offset in
-      guard let day = calendar.date(byAdding: .day, value: offset, to: date)
-      else { return nil }
-      let key = formatter.string(from: day)
-      return DailyTokenUsage(startDate: key, tokens: valuesByDate[key] ?? 0)
+      calendar.date(byAdding: .day, value: offset, to: today).map(formatter.string(from:))
     }
   }
 }

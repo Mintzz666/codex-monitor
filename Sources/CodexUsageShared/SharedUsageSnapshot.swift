@@ -30,13 +30,15 @@ public struct SharedDailyTokenUsage: Codable, Equatable, Sendable, Identifiable 
 
   public init(startDate: String, tokens: Int64) {
     self.startDate = startDate
-    self.tokens = max(0, tokens)
+    self.tokens = tokens
   }
 
   public var id: String { startDate }
 }
 
 public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
+  public static let reportedDailyTokenUsageVersion = 1
+
   public let usedPercent: Double
   public let resetsAt: Date?
   public let planType: String?
@@ -47,6 +49,7 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
   public let subscriptionID: String?
   public let additionalWindows: [SharedUsageWindow]?
   public let dailyTokenUsage: [SharedDailyTokenUsage]?
+  public let dailyTokenUsageVersion: Int?
   public let lifetimeTokens: Int64?
   public let accountFingerprint: String?
   public let rateLimitsJSON: String?
@@ -64,6 +67,7 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
     subscriptionID: String? = nil,
     additionalWindows: [SharedUsageWindow]? = nil,
     dailyTokenUsage: [SharedDailyTokenUsage]? = nil,
+    dailyTokenUsageVersion: Int? = nil,
     lifetimeTokens: Int64? = nil,
     accountFingerprint: String? = nil,
     rateLimitsJSON: String? = nil,
@@ -80,6 +84,7 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
     self.subscriptionID = subscriptionID
     self.additionalWindows = additionalWindows
     self.dailyTokenUsage = dailyTokenUsage
+    self.dailyTokenUsageVersion = dailyTokenUsageVersion
     self.lifetimeTokens = lifetimeTokens
     self.accountFingerprint = accountFingerprint
     self.rateLimitsJSON = rateLimitsJSON
@@ -89,6 +94,13 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
 
   public var remainingPercent: Double {
     max(0, 100 - usedPercent)
+  }
+
+  public var reportedDailyTokenUsage: [SharedDailyTokenUsage]? {
+    // Older writers padded every missing day with a zero indistinguishable
+    // from a reported zero. Retain known positive counts from those caches.
+    let minimum: Int64 = dailyTokenUsageVersion == Self.reportedDailyTokenUsageVersion ? 0 : 1
+    return dailyTokenUsage?.filter { $0.tokens >= minimum }
   }
 
   public func isStale(
@@ -121,6 +133,7 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
       subscriptionID: subscriptionID,
       additionalWindows: additionalWindows,
       dailyTokenUsage: dailyTokenUsage,
+      dailyTokenUsageVersion: dailyTokenUsageVersion,
       lifetimeTokens: lifetimeTokens,
       isCached: cached ?? isCached
     )

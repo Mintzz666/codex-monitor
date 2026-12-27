@@ -605,7 +605,7 @@ final class UsageViewModel: ObservableObject {
       },
       tokenUsage: TokenUsage(
         lifetimeTokens: cached.lifetimeTokens, peakDailyTokens: nil, currentStreakDays: nil,
-        dailyBuckets: cached.dailyTokenUsage?.map {
+        dailyBuckets: cached.reportedDailyTokenUsage?.map {
           DailyTokenUsage(startDate: $0.startDate, tokens: $0.tokens)
         }
       ),
@@ -648,6 +648,7 @@ final class UsageViewModel: ObservableObject {
     guard !isPreview else { return }
     let type = snapshot.sharedPlanType
     let trusted = !cached && snapshot.accountFingerprint != nil && snapshot.rateLimitsJSON != nil
+    let reportedDailyBuckets = snapshot.tokenUsage?.reportedDailyBuckets
     let shared = SharedUsageSnapshot(
       usedPercent: snapshot.usedPercent, resetsAt: snapshot.resetsAt, planType: type,
       limitName: "codex", updatedAt: time, windowDurationMinutes: snapshot.windowDurationMinutes,
@@ -658,10 +659,13 @@ final class UsageViewModel: ObservableObject {
           label: "codex", usedPercent: $0.usedPercent,
           windowDurationMinutes: $0.windowDurationMinutes, resetsAt: $0.resetsAt)
       },
-      dailyTokenUsage: snapshot.tokenUsage?.reportedDailyBuckets.map {
+      dailyTokenUsage: reportedDailyBuckets.map {
         DailyTokenSeries.sevenDaysEnding(on: time, buckets: $0, timeZone: clock.zone).map {
           SharedDailyTokenUsage(startDate: $0.startDate, tokens: $0.tokens)
         }
+      },
+      dailyTokenUsageVersion: reportedDailyBuckets.map { _ in
+        SharedUsageSnapshot.reportedDailyTokenUsageVersion
       },
       lifetimeTokens: snapshot.tokenUsage?.lifetimeTokens,
       accountFingerprint: trusted ? snapshot.accountFingerprint : nil,
@@ -780,11 +784,11 @@ final class UsageViewModel: ObservableObject {
     let hasCodex = scenario != "gemini-only" && scenario != "empty"
     let hasGemini = scenario != "codex-only" && scenario != "empty"
     let shortOnly = scenario == "short-only"
-    let daily = DailyTokenSeries.sevenDaysEnding(on: end, buckets: [], timeZone: clock.zone)
+    let daily = DailyTokenSeries.sevenDayKeys(endingOn: end, timeZone: clock.zone)
     let bucketSamples = zip(
       daily, [420_000, 760_000, 510_000, 1_240_000, 930_000, 1_520_000, 680_000]
     )
-    .map { DailyTokenUsage(startDate: $0.startDate, tokens: Int64($1)) }
+    .map { DailyTokenUsage(startDate: $0, tokens: Int64($1)) }
     let first = ["empty", "collecting"].contains(scenario) ? 0 : 60
     notificationsEnabled = false
     for step in stride(from: first, through: 0, by: -1) {

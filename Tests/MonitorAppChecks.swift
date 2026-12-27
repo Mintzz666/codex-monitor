@@ -507,6 +507,105 @@ struct MonitorAppChecks {
     }
   }
 
+  static func exerciseDailyTokenWidget() {
+    let clock = MonitorClock.singapore
+    let midnight = clock.calendar.date(from: DateComponents(year: 2027, month: 1, day: 1))!
+    let before = midnight.addingTimeInterval(-20)
+    let history: [DailyTokenUsage] = [
+      .init(startDate: "2026-12-26", tokens: 28),
+      .init(startDate: "2026-12-27", tokens: 54),
+      .init(startDate: "2026-12-29", tokens: 33),
+    ]
+    let explicitZero = DailyTokenUsage(startDate: "2026-12-31", tokens: 0)
+    let future = DailyTokenUsage(startDate: "2027-01-02", tokens: 200)
+    let dailyDir = output.appendingPathComponent("daily-token-fixture")
+    let store = SharedUsageStore(directoryURL: dailyDir)
+    let model = UsageViewModel(
+      sharedUsageStore: store,
+      sharedWidgetPreferencesStore: SharedWidgetPreferencesStore(directoryURL: dailyDir),
+      localUsageServer: LocalUsageSnapshotServer(ports: []),
+      displayLanguage: .english,
+      languageDefaults: UserDefaults(suiteName: "com.example.daily-token-test-\(UUID())")!,
+      ledgerURL: dailyDir.appendingPathComponent("ledger"))
+
+    func publish(_ dailyBuckets: [DailyTokenUsage]?) -> SharedUsageSnapshot {
+      let usage = UsageSnapshot(
+        usedPercent: 37, windowDurationMinutes: 10080,
+        resetsAt: midnight.addingTimeInterval(3600), planType: "pro", limitName: "codex",
+        reachedLimitType: nil, tokenUsage: TokenUsage(
+          lifetimeTokens: 115, peakDailyTokens: nil, currentStreakDays: nil,
+          dailyBuckets: dailyBuckets),
+        accountFingerprint: "daily-fixture", rateLimitsJSON: "{}", observedAt: before)
+      model.receiveCodex(usage, at: before)
+      guard let published = store.load() else {
+        check(false, "model publishes its fixture to the shared snapshot")
+        fatalError("missing fixture snapshot")
+      }
+      return published
+    }
+
+    func entry(_ shared: SharedUsageSnapshot, at date: Date = before, language: String = "en")
+      -> UsageTimelineEntry
+    {
+      UsageTimelineEntry(
+        date: date, snapshot: shared, gemini: nil, languageCode: language, clock: clock)
+    }
+
+    func chart(_ shared: SharedUsageSnapshot, at date: Date = before) -> DailyTokenChartData {
+      DailyTokenChartData(snapshot: shared, date: date, clock: clock)
+    }
+
+    let partial = publish(history + [future])
+    let partialChart = chart(partial)
+    check(
+      partial.dailyTokenUsage?.map(\.tokens) == [28, 54, 33]
+        && partial.dailyTokenUsageVersion == SharedUsageSnapshot.reportedDailyTokenUsageVersion
+        && partialChart.dates == (25...31).map { "2026-12-\($0)" }
+        && partialChart.points.map(\.index) == [1, 2, 4]
+        && partialChart.points[0].segment == partialChart.points[1].segment
+        && partialChart.points[1].segment != partialChart.points[2].segment
+        && partialChart.todayTokens == nil
+        && UsageWidgetView(entry: entry(partial)).todayTokenText(partialChart) == "Today  Pending"
+        && UsageWidgetView(entry: entry(partial, language: "zh-Hans")).todayTokenText(partialChart)
+          == "今日  待更新",
+      "missing days keep seven calendar ticks and split the widget chart into segments")
+
+    let zero = publish(history + [explicitZero])
+    let zeroChart = chart(zero)
+    check(
+      zeroChart.points.last?.index == 6 && zeroChart.points.last?.tokens == 0
+        && UsageWidgetView(entry: entry(zero)).todayTokenText(zeroChart) == "Today  0",
+      "an explicit zero survives publication and appears at the true date")
+
+    let legacy = SharedUsageSnapshot(
+      usedPercent: 37, resetsAt: zero.resetsAt, planType: "pro", limitName: "codex",
+      updatedAt: before, dailyTokenUsage: zero.dailyTokenUsage)
+    check(
+      chart(legacy).points.map(\.index) == [1, 2, 4] && chart(legacy).todayTokens == nil,
+      "an unversioned cache keeps known history and hides ambiguous zero")
+
+    let midnightEntry = entry(zero).entries().first(where: { $0.date == midnight })
+    let afterChart = chart(zero, at: midnight)
+    check(
+      midnightEntry != nil && afterChart.dates.first == "2026-12-26"
+        && afterChart.dates.last == "2027-01-01" && afterChart.points.last?.index == 5
+        && afterChart.todayTokens == nil
+        && UsageWidgetView(entry: entry(zero, at: midnight)).todayTokenText(afterChart)
+          == "Today  Pending",
+      "midnight widget entry moves an existing zero to yesterday and waits for today")
+
+    let empty = publish([])
+    let absent = publish(nil)
+    check(
+      empty.dailyTokenUsage?.isEmpty == true && absent.dailyTokenUsage == nil
+        && [empty, absent].allSatisfy { snapshot in
+          let data = chart(snapshot)
+          return data.dates.count == 7 && data.points.isEmpty
+            && UsageWidgetView(entry: entry(snapshot)).todayTokenText(data) == "Today  Pending"
+        },
+      "both an empty and an absent bucket response render today's value as pending")
+  }
+
   static func exerciseWidget() throws {
     let reset = base.addingTimeInterval(42)
     let snapshot = SharedUsageSnapshot(
@@ -590,6 +689,10 @@ struct MonitorAppChecks {
       print("Missing isolated test output directory")
       exit(1)
     }
+    if CommandLine.arguments.contains("--daily-token-checks") {
+      exerciseDailyTokenWidget()
+      return
+    }
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.prohibited)
     NSApp.finishLaunching()
@@ -599,6 +702,7 @@ struct MonitorAppChecks {
     exerciseAlertMessages()
     exerciseGeminiHubGeneration()
     exerciseControls()
+    exerciseDailyTokenWidget()
     do { try exerciseWidget() } catch {
       fputs("FAIL native capture \(error)\n", stderr)
       exit(1)
