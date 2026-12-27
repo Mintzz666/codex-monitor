@@ -13,18 +13,16 @@ public actor CodexAppServerClient {
   }
 
   public func fetchUsage() async throws -> UsageSnapshot {
-    let executableURL = try explicitExecutableURL ?? CodexExecutableLocator.resolve()
-    let timeout = timeout
+    try Task.checkCancellation()
+    guard timeout > 0, timeout.isFinite else { throw CodexAppServerClientError.timeout }
     let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    let executableURL = try explicitExecutableURL ?? CodexExecutableLocator.resolve()
 
     var lastError: Error?
     let configurations = CodexAppServerProbeConfiguration.candidates()
 
     for (index, configuration) in configurations.enumerated() {
-      let remaining = deadline - ProcessInfo.processInfo.systemUptime
-      guard remaining > 0 else {
-        break
-      }
+      try Task.checkCancellation()
       let credentialIdentity = CredentialIdentity.current()
       if creditCache?.identity != credentialIdentity || creditCache?.isFresh != true {
         creditCache = nil
@@ -33,22 +31,33 @@ public actor CodexAppServerClient {
 
       // Reserve time for the next attempt instead of letting the first slow
       // connection consume the entire refresh deadline.
-      let attemptTimeout = remaining / Double(configurations.count - index)
+      let now = ProcessInfo.processInfo.systemUptime
+      guard now < deadline else { break }
+      let attemptDeadline = now + (deadline - now) / Double(configurations.count - index)
       do {
-        let responses = try await Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .utility) {
           try CodexAppServerProbe(
             executableURL: executableURL,
             arguments: configuration.arguments,
             environment: configuration.environment,
             cachedCreditCount: cachedCount
-          ).run(timeout: attemptTimeout)
-        }.value
+          ).run(deadline: attemptDeadline)
+        }
+        let responses = try await withTaskCancellationHandler {
+          try await worker.value
+        } onCancel: {
+          worker.cancel()
+        }
+        try Task.checkCancellation()
 
-        return try decodeUsage(
+        let snapshot = try decodeUsage(
           from: responses,
           credentialIdentity: credentialIdentity
         )
+        try Task.checkCancellation()
+        return snapshot
       } catch {
+        try Task.checkCancellation()
         lastError = error
         let canRetry =
           index + 1 < configurations.count
@@ -63,10 +72,10 @@ public actor CodexAppServerClient {
   }
 
   private func decodeUsage(
-    from responses: [Int: Data],
+    from responses: [Int: RPCResponse],
     credentialIdentity: CredentialIdentity?
   ) throws -> UsageSnapshot {
-    guard let accountData = responses[1] else {
+    guard let accountData = responses[1]?.data else {
       throw CodexAppServerClientError.missingResponse("account/read")
     }
     let decoder = JSONDecoder()
@@ -85,9 +94,10 @@ public actor CodexAppServerClient {
       throw CodexAppServerClientError.notSignedIn
     }
 
-    guard let rateLimitsData = responses[2] else {
+    guard let rateLimitsResponse = responses[2] else {
       throw CodexAppServerClientError.missingResponse("account/rateLimits/read")
     }
+    let rateLimitsData = rateLimitsResponse.data
 
     let rateLimitsEnvelope = try decoder.decode(
       RPCEnvelope<RateLimitsReadResult>.self,
@@ -114,7 +124,7 @@ public actor CodexAppServerClient {
       if creditCache?.identity != credentialIdentity || creditCache?.summary.count != count {
         creditCache = nil
       }
-      let details = responses[4].flatMap(parseRawQuotaResult)
+      let details = responses[4].flatMap { parseRawQuotaResult(from: $0.data) }
       if let details, details.matches(credentialIdentity), details.credits?.count == count,
         details.credits?.hasDetails == true
       {
@@ -129,11 +139,12 @@ public actor CodexAppServerClient {
 
     let selected = try WeeklyUsageSelector.select(
       from: rateLimits,
-      accountPlanType: accountEnvelope.result?.account?.planType
+      accountPlanType: accountEnvelope.result?.account?.planType,
+      observedAt: rateLimitsResponse.receivedAt
     )
 
     let tokenUsage: TokenUsage?
-    if let usageData = responses[3],
+    if let usageData = responses[3]?.data,
       let usageEnvelope = try? decoder.decode(
         RPCEnvelope<AccountUsageReadResult>.self,
         from: usageData
@@ -464,13 +475,23 @@ private struct RPCResponseHeader: Decodable {
   let error: RPCErrorPayload?
 }
 
+private struct RPCResponse: Sendable {
+  let data: Data
+  let receivedAt: Date
+  let receivedUptime: TimeInterval
+}
+
 private struct CodexAppServerProbe: Sendable {
   let executableURL: URL
   let arguments: [String]
   let environment: [String: String]
   let cachedCreditCount: Int?
 
-  func run(timeout: TimeInterval) throws -> [Int: Data] {
+  func run(deadline: TimeInterval) throws -> [Int: RPCResponse] {
+    try Task.checkCancellation()
+    guard ProcessInfo.processInfo.systemUptime < deadline else {
+      throw CodexAppServerClientError.timeout
+    }
     let process = Process()
     let standardInput = Pipe()
     let standardOutput = Pipe()
@@ -494,7 +515,7 @@ private struct CodexAppServerProbe: Sendable {
     defer {
       try? inputHandle.close()
       try? outputHandle.close()
-      stop(process)
+      stop(process, deadline: deadline)
     }
 
     // A helper can close stdin before its last response reaches us. Keep
@@ -508,11 +529,10 @@ private struct CodexAppServerProbe: Sendable {
       to: inputHandle
     )
 
-    let deadline = ProcessInfo.processInfo.systemUptime + timeout
     var frame = Data()
     var discardingLine = false
     var bytes = [UInt8](repeating: 0, count: 16_384)
-    var responses: [Int: Data] = [:]
+    var responses: [Int: RPCResponse] = [:]
     let outputDescriptor = outputHandle.fileDescriptor
     let currentFlags = fcntl(outputDescriptor, F_GETFL)
     guard currentFlags >= 0,
@@ -532,9 +552,10 @@ private struct CodexAppServerProbe: Sendable {
     var didRetryRateLimitParameters = false
 
     while ProcessInfo.processInfo.systemUptime < deadline {
+      try Task.checkCancellation()
       let remainingMilliseconds = max(
         1,
-        min(250, Int((deadline - ProcessInfo.processInfo.systemUptime) * 1_000))
+        Int(min(100, (deadline - ProcessInfo.processInfo.systemUptime) * 1_000))
       )
       descriptor.revents = 0
       let pollResult = Darwin.poll(&descriptor, 1, Int32(remainingMilliseconds))
@@ -555,6 +576,7 @@ private struct CodexAppServerProbe: Sendable {
         if byteCount > 0 {
           try consumeLines(
             bytes.prefix(byteCount), frame: &frame, discardingLine: &discardingLine,
+            receivedAt: Date(), receivedUptime: ProcessInfo.processInfo.systemUptime,
             into: &responses)
         } else if byteCount == 0 {
           // EOF is permanent even if the child is still running.
@@ -576,10 +598,10 @@ private struct CodexAppServerProbe: Sendable {
         didSendInitialized = true
       }
 
-      if responses[1] != nil, !didSendAccountDataRequests {
+      if let accountData = responses[1]?.data, !didSendAccountDataRequests {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let account = try decoder.decode(RPCEnvelope<AccountReadResult>.self, from: responses[1]!)
+        let account = try decoder.decode(RPCEnvelope<AccountReadResult>.self, from: accountData)
         if let error = account.error { throw error }
         if account.result?.requiresOpenaiAuth == true, account.result?.account == nil {
           throw CodexAppServerClientError.notSignedIn
@@ -593,8 +615,8 @@ private struct CodexAppServerProbe: Sendable {
         didSendAccountDataRequests = true
       }
 
-      if rateLimitsReceivedAt == nil, let data = responses[2] {
-        let header = try JSONDecoder().decode(RPCResponseHeader.self, from: data)
+      if rateLimitsReceivedAt == nil, let response = responses[2] {
+        let header = try JSONDecoder().decode(RPCResponseHeader.self, from: response.data)
         if let error = header.error {
           if error.code == -32602, !didRetryRateLimitParameters {
             // Older CLI builds may not accept the background-poll parameter.
@@ -605,8 +627,8 @@ private struct CodexAppServerProbe: Sendable {
             throw error
           }
         } else {
-          rateLimitsReceivedAt = ProcessInfo.processInfo.systemUptime
-          if let credits = parseRawQuotaResult(from: data)?.credits,
+          rateLimitsReceivedAt = response.receivedUptime
+          if let credits = parseRawQuotaResult(from: response.data)?.credits,
             credits.count > 0, !credits.hasDetails, credits.count != cachedCreditCount
           {
             waitingForCredits = true
@@ -658,7 +680,9 @@ private struct CodexAppServerProbe: Sendable {
     _ bytes: ArraySlice<UInt8>,
     frame: inout Data,
     discardingLine: inout Bool,
-    into responses: inout [Int: Data]
+    receivedAt: Date,
+    receivedUptime: TimeInterval,
+    into responses: inout [Int: RPCResponse]
   ) throws {
     // Search only new bytes, even for fragmented replies. Bound an
     // unterminated frame independent of the process timeout.
@@ -693,19 +717,20 @@ private struct CodexAppServerProbe: Sendable {
         throw error
       }
       if let id = header.id, (0...4).contains(id), responses[id] == nil {
-        responses[id] = line
+        responses[id] = RPCResponse(
+          data: line, receivedAt: receivedAt, receivedUptime: receivedUptime)
       }
     }
   }
 
-  private func stop(_ process: Process) {
+  private func stop(_ process: Process, deadline: TimeInterval) {
     guard process.isRunning else {
       return
     }
 
     process.terminate()
-    let gracefulDeadline = Date().addingTimeInterval(1)
-    while process.isRunning, Date() < gracefulDeadline {
+    let gracefulDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 0.15)
+    while process.isRunning, ProcessInfo.processInfo.systemUptime < gracefulDeadline {
       usleep(10_000)
     }
     if process.isRunning {

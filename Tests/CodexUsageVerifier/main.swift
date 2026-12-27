@@ -12,6 +12,7 @@ struct CodexUsageVerifier {
       try await verifyAppServerCompatibility()
       try await SharedQuotaChecks.run()
       try await NetworkChecks.run()
+      // Register budget verification here when the budget target is integrated.
       try await verifyLocalSnapshotBridge()
       try await verifySegmentedWidgetResponse()
       try await verifyListenerRecovery()
@@ -176,12 +177,11 @@ struct CodexUsageVerifier {
       }
       """
     )
-    do {
-      _ = try WeeklyUsageSelector.select(from: shortWindow, accountPlanType: nil)
-      throw VerificationFailure("拒绝把短周期误认为周限额")
-    } catch UsageSelectionError.noWeeklyWindow {
-      print("PASS 拒绝把短周期误认为周限额")
-    }
+    let shortUsage = try WeeklyUsageSelector.select(from: shortWindow, accountPlanType: nil)
+    try expect(
+      shortUsage.windowDurationMinutes == 300 && shortUsage.usedPercent == 10
+        && shortUsage.additionalWindows.isEmpty,
+      "仅返回 5 小时时保留真实 300 分钟窗口")
 
     let now = Date(timeIntervalSince1970: 2_000_000_000)
     let boundary = now.addingTimeInterval(9)
@@ -195,10 +195,22 @@ struct CodexUsageVerifier {
         && UsageRefreshPolicy.delay(failures: 0, resets: [], now: now) == 60,
       "已过期或未知的重置时间不会造成刷新循环")
     try expect(
-      UsageRefreshPolicy.isFresh(updatedAt: now, resets: dates, maxAge: 60, now: now)
-        && !UsageRefreshPolicy.isFresh(updatedAt: now, resets: dates, maxAge: 60, now: boundary)
+      !UsageRefreshPolicy.isFresh(updatedAt: now, resets: dates, maxAge: 60, now: now)
+        && UsageRefreshPolicy.isFresh(updatedAt: now, resets: [boundary], maxAge: 60, now: now)
+        && !UsageRefreshPolicy.isFresh(updatedAt: now, resets: [boundary], maxAge: 60, now: boundary)
         && !UsageRefreshPolicy.isFresh(updatedAt: boundary, resets: [], maxAge: 60, now: now),
-      "跨重置点或时钟回拨时不跳过刷新")
+      "任何已到重置时间的窗口待核实，包括采集时就已过期的重置")
+    try expect(
+      !UsageRefreshPolicy.isWindowFresh(observedAt: nil, resetsAt: nil, now: now)
+        && UsageRefreshPolicy.isWindowFresh(
+          observedAt: now.addingTimeInterval(5), resetsAt: nil, now: now)
+        && !UsageRefreshPolicy.isWindowFresh(
+          observedAt: now.addingTimeInterval(5.01), resetsAt: nil, now: now)
+        && UsageRefreshPolicy.isWindowFresh(
+          observedAt: now.addingTimeInterval(-149.99), resetsAt: nil, now: now)
+        && !UsageRefreshPolicy.isWindowFresh(
+          observedAt: now.addingTimeInterval(-150), resetsAt: nil, now: now),
+      "单窗有效期包含负五秒容差，排除无观测时间和距今至少 150 秒的读数")
     try verifyCodexWindowPrecedence()
     try verifyExecutableOverride()
     try verifySharedUsageStore()
@@ -214,7 +226,10 @@ struct CodexUsageVerifier {
        "secondary":{"usedPercent":44,"windowDurationMins":300,"resetsAt":0}}
       """#
     let other = #"{"limitId":"other","primary":{"usedPercent":4,"windowDurationMins":10080}}"#
-    let short = #"{"primary":{"usedPercent":9,"windowDurationMins":300}}"#
+    let short = #"""
+      {"primary":{"usedPercent":3,"windowDurationMins":60},
+       "secondary":{"usedPercent":9,"windowDurationMins":300}}
+      """#
     let milliseconds = try decodeRateLimits(
       #"{"rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":10080,"resetsAt":1735000000000}}}"#
     )
@@ -237,16 +252,28 @@ struct CodexUsageVerifier {
       #"{"rateLimits":\#(other)}"#,
       #"{"rateLimits":\#(legacy),"rateLimitsByLimitId":{"codex":null}}"#,
       #"{"rateLimits":\#(legacy),"rateLimitsByLimitId":{"codex":\#(other)}}"#,
-      #"{"rateLimits":\#(legacy),"rateLimitsByLimitId":{"codex":\#(short)}}"#,
     ] {
       let input = try decodeRateLimits(json)
       do {
         _ = try WeeklyUsageSelector.select(from: input, accountPlanType: nil)
         throw VerificationFailure("不可回退到陈旧镜像或其他产品的额度")
       } catch is UsageSelectionError {
-        print("PASS 无有效 Codex 周窗口时拒绝混用额度")
+        print("PASS 无有效 Codex 窗口时拒绝混用额度")
       }
     }
+    let keyedShort = try decodeRateLimits(
+      #"{"rateLimits":\#(legacy),"rateLimitsByLimitId":{"codex":\#(short),"other":\#(other)}}"#)
+    let shortUsage = try WeeklyUsageSelector.select(from: keyedShort, accountPlanType: nil)
+    try expect(
+      shortUsage.usedPercent == 9 && shortUsage.windowDurationMinutes == 300
+        && shortUsage.additionalWindows.map(\.windowDurationMinutes) == [60],
+      "权威组缺周窗时首选 300 分钟，保留该组其余有效时长")
+    let custom = try decodeRateLimits(
+      #"{"rateLimitsByLimitId":{"codex":{"primary":false,"secondary":{"usedPercent":11,"windowDurationMins":90}}}}"#)
+    let customUsage = try WeeklyUsageSelector.select(from: custom, accountPlanType: nil)
+    try expect(
+      customUsage.usedPercent == 11 && customUsage.windowDurationMinutes == 90,
+      "损坏的窗口不阻断同组另一有效窗口")
   }
 
   private static func verifyDailyTokenSeries() throws {
@@ -314,7 +341,7 @@ struct CodexUsageVerifier {
       }
       return entries
     }()
-    let hasCodexWeeklyWindow = rateLimitEntries.contains { limitID, limit in
+    let hasSelectedCodexWindow = rateLimitEntries.contains { limitID, limit in
       guard limitID == "codex" else { return false }
       return ["primary", "secondary"].contains { key in
         guard let window = limit[key] as? [String: Any],
@@ -325,14 +352,14 @@ struct CodexUsageVerifier {
         let duration =
           window["windowDurationMins"] as? Int
           ?? (window["windowDurationSeconds"] as? Int).map { ($0 + 59) / 60 }
-        return duration.map { (8_640...11_520).contains($0) } ?? false
+        return duration == snapshot.windowDurationMinutes
       }
     }
     try expect(
       quotaObject["accountId"] == nil
         && quotaObject["account_id"] == nil
-        && hasCodexWeeklyWindow,
-      "实时 rateLimitsJSON 可解析、已脱敏且包含 Codex 周窗口"
+        && hasSelectedCodexWindow,
+      "实时 rateLimitsJSON 可解析、已脱敏且包含所选 Codex 窗口"
     )
 
     let hasTokenUsage =
@@ -340,9 +367,9 @@ struct CodexUsageVerifier {
         $0.lifetimeTokens != nil || !$0.dailyBuckets.isEmpty
       } ?? false
     try expect((0...100).contains(snapshot.usedPercent), "实时使用率范围")
-    try expect(snapshot.windowDurationMinutes == 10_080, "实时周窗口长度")
+    try expect(snapshot.windowDurationMinutes > 0 && snapshot.observedAt != nil, "实时窗口和观测时间")
     print(
-      "PASS 实时 Codex 周额度已验证，"
+      "PASS 实时 Codex 额度已验证，"
         + String(format: "耗时 %.2f 秒", ProcessInfo.processInfo.systemUptime - started)
         + "，Token 数据\(hasTokenUsage ? "已读取" : "暂不可用")"
     )
@@ -677,13 +704,16 @@ struct CodexUsageVerifier {
           {"bucketId":"gemini-weekly","remainingFraction":0.625,"resetTime":"2026-12-06T02:00:00Z"}]}
       ]}}
       """.utf8)
-    let now = Date()
+    let now = Date(timeIntervalSince1970: 1_796_000_000)
     let quota = try AntigravityQuotaClient.decode(data, fetchedAt: now)
     try expect(quota.weekly?.remainingPercent == 62.5, "Gemini 周额度来自共享模型分组")
     try expect(quota.fiveHour?.remainingPercent == 0, "有重置时间且 Protobuf 省略零值时识别为额度耗尽")
     try expect(quota.fiveHour?.resetsAt != nil, "Gemini 5 小时重置时间支持毫秒")
     try expect(!quota.isStale(relativeTo: now), "新 Gemini 数据可展示")
-    try expect(quota.isStale(relativeTo: now.addingTimeInterval(151)), "过期 Gemini 数据不展示为当前额度")
+    try expect(
+      !quota.isStale(relativeTo: now.addingTimeInterval(149.999))
+        && quota.isStale(relativeTo: now.addingTimeInterval(150)),
+      "Gemini 观测满 150 秒时过期")
 
     let cliOutput = """
       {"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[
@@ -702,6 +732,61 @@ struct CodexUsageVerifier {
       cliOutput.replacingOccurrences(of: "\"num_turns\":0", with: "\"num_turns\":1").utf8)
     try expect(
       (try? AntigravityQuotaClient.decodeCLI(agentTurnOutput)) == nil, "只接受零对话轮次的 CLI 用量命令")
+
+    let split = try AntigravityQuotaClient.decode(Data(#"""
+      {"groups":[false,{"displayName":"Other","buckets":[
+        {"window":"weekly","remainingFraction":0.12}]},
+        {"buckets":[null,{"bucketId":"gemini-5h"}]},
+        {"buckets":[{"bucketId":"gemini-weekly","resetTime":"1970-01-01T00:00:00Z"}]}]}
+      """#.utf8), fetchedAt: now)
+    try expect(
+      !split.isPartial && split.weekly?.remainingPercent == 100
+        && split.fiveHour?.remainingPercent == 100 && split.fetchedAt == now,
+      "分组查找两个精确 Gemini 窗口，保留 protobuf 省略值与零时间戳的满额语义")
+
+    for malformed in [
+      #""remainingFraction":null"#, #""remainingFraction":true"#,
+      #""remainingFraction":"0.5""#, #""remainingFraction":1.25"#,
+      #""remainingFraction":-0.25"#, #""remainingFractions":0.5"#,
+      #""resetTime":null"#, #""resetTime":13"#,
+      #""resetTime":"unknown""#, #""resetTime":"1969-01-01T00:00:00Z""#,
+      #""window":23"#,
+    ] {
+      let partial = try AntigravityQuotaClient.decode(Data(#"""
+        {"groups":[{"buckets":[{"bucketId":"gemini-weekly",\#(malformed)}]},
+          {"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":0.9},
+            {"bucketId":"gemini-5h","remainingFraction":0.7}]}]}
+        """#.utf8), fetchedAt: now)
+      try expect(
+        partial.isPartial && partial.weekly == nil && partial.fiveHour?.remainingPercent == 70,
+        "Gemini 仍保留可读窗口，拒绝将畸形精确桶作省略值或从其他桶替代")
+    }
+
+    let alias = try AntigravityQuotaClient.decode(Data(#"""
+      {"groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly"},
+        {"window":"5h","remainingFraction":0.5}]}]}
+      """#.utf8), fetchedAt: now)
+    try expect(
+      alias.isPartial && alias.weekly == nil && alias.fiveHour?.remainingPercent == 50,
+      "Gemini Models 可按窗口别名读取明确数值，别名缺字段不推断为满额")
+    let duplicate = try AntigravityQuotaClient.decode(Data(#"""
+      {"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.44},
+        {"bucketId":"gemini-weekly","remainingFraction":0.1}]},
+        {"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]}]}
+      """#.utf8), fetchedAt: now)
+    try expect(
+      duplicate.isPartial && duplicate.weekly == nil && duplicate.fiveHour?.remainingPercent == 44,
+      "重复的精确 Gemini 周额度冲突时只接受可确认的 5 小时值")
+    let fresh = GeminiQuotaSnapshot(
+      weekly: .init(remainingPercent: 62, resetsAt: now.addingTimeInterval(30)),
+      fiveHour: .init(remainingPercent: 51, resetsAt: now.addingTimeInterval(1)),
+      fetchedAt: now)
+    let afterShortReset = fresh.freshWindows(relativeTo: now.addingTimeInterval(1))
+    try expect(
+      afterShortReset?.weekly == fresh.weekly && afterShortReset?.fiveHour == nil
+        && afterShortReset?.fetchedAt == now
+        && fresh.freshWindows(relativeTo: now.addingTimeInterval(30)) == nil,
+      "Gemini 两个窗口独立判断重置，移除过时读数时保留原观测时间")
   }
 
   private static func verifyLocalSnapshotBridge() async throws {

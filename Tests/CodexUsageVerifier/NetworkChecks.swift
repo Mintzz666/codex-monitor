@@ -1,4 +1,5 @@
 import CodexUsageCore
+import CodexUsageShared
 import Darwin
 import Foundation
 
@@ -13,11 +14,182 @@ enum NetworkChecks {
     try await checkFragmentedReplies()
     try await checkOversizedOptionalReply()
     try await checkTimeoutIsSharedAcrossAttempts()
+    try await checkCodexCancellationStopsProbe()
     try await checkTransientRPCErrorRetries()
     try await checkNotSignedInDoesNotRetry()
     try await checkMissingOptionalUsageDoesNotDelayQuota()
     try await checkInvalidParamsFallsBackInSameProcess()
+    try await checkOptionalTokenWaitPreservesObservation()
+    try await checkGeminiCLIVersionCacheAndBackoff()
+    try await checkGeminiCLIDeadlineAndCancellation()
   }
+
+  private static func checkOptionalTokenWaitPreservesObservation() async throws {
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = try makeExecutable(
+      named: "optional-token-reset", in: directory,
+      body: #"""
+        while IFS= read -r line; do
+          case "$line" in
+            *'"id":0'*) printf '%s\n' '{"id":0,"result":{}}' ;;
+            *'"id":1'*) printf '%s\n' '\#(accountReply)' ;;
+            *'"id":2'*)
+              previous=$(/bin/date +%s)
+              now=$previous
+              while [ "$now" = "$previous" ]; do
+                /bin/sleep 0.02
+                now=$(/bin/date +%s)
+              done
+              reset=$(( now + 1 ))
+              printf '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":29,"windowDurationMins":300,"resetsAt":%s},"secondary":{"usedPercent":36,"windowDurationMins":10080,"resetsAt":1893456000}}}}\n' "$reset"
+              ;;
+            *'"id":3'*)
+              /bin/sleep 1.2
+              printf '%s\n' '{"id":3,"result":{"summary":{"lifetimeTokens":71}}}'
+              ;;
+          esac
+        done
+        """#)
+    let snapshot = try await CodexAppServerClient(executableURL: executable, timeout: 6).fetchUsage()
+    let now = Date()
+    let shortReset = snapshot.additionalWindows.first?.resetsAt
+    try expect(
+      snapshot.tokenUsage?.lifetimeTokens == 71
+        && (shortReset.map { (snapshot.observedAt ?? now) < $0 && $0 <= now } ?? false)
+        && UsageRefreshPolicy.isWindowFresh(
+          observedAt: snapshot.observedAt, resetsAt: snapshot.resetsAt, now: now)
+        && !UsageRefreshPolicy.isWindowFresh(
+          observedAt: snapshot.observedAt, resetsAt: shortReset, now: now),
+      "等待可选 Token 跨短窗重置时保留周窗的当前读数")
+  }
+
+  private static func checkCodexCancellationStopsProbe() async throws {
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let pidFile = directory.appendingPathComponent("app-server.pid")
+    let executable = try makeExecutable(
+      named: "cancel-app-server", in: directory,
+      body: """
+        printf '%s\\n' "$$" > \(shellQuote(pidFile.path))
+        exec /bin/sleep 20
+        """)
+    let client = CodexAppServerClient(executableURL: executable, timeout: 20)
+    let request = Task { try await client.fetchUsage() }
+    let pid = try await waitForProcess(at: pidFile)
+    let start = ProcessInfo.processInfo.systemUptime
+    request.cancel()
+    do {
+      _ = try await request.value
+      throw NetworkCheckFailure.assertion("Codex 取消应传给调用方")
+    } catch is CancellationError {
+      try expect(
+        kill(pid, 0) == -1 && ProcessInfo.processInfo.systemUptime - start < 1,
+        "Codex 取消后快速回收当前探针进程")
+    }
+  }
+
+  private static func checkGeminiCLIVersionCacheAndBackoff() async throws {
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let versionCount = directory.appendingPathComponent("version-count")
+    let usageCount = directory.appendingPathComponent("usage-count")
+    let failure = directory.appendingPathComponent("force-failure")
+    func fixture(version: String) throws -> URL {
+      try makeExecutable(
+        named: "agy-version", in: directory,
+        body: """
+          if [ "$1" = "--version" ]; then
+            \(counterPreamble(at: versionCount))
+            printf '%s\\n' \(shellQuote(version))
+            exit 0
+          fi
+          \(counterPreamble(at: usageCount))
+          [ ! -f \(shellQuote(failure.path)) ] || exit 1
+          printf '%s\\n' \(shellQuote(geminiCLIReply))
+          /bin/sleep 0.15
+          """)
+    }
+    let client = AntigravityQuotaClient(hubTimeout: 1, cliTimeout: 3)
+    let executable = try fixture(version: "1.1.11")
+    let first = try await client.fetchFromCLI(executable: executable)
+    try expect(
+      first.weekly?.remainingPercent == 70 && Date().timeIntervalSince(first.fetchedAt) >= 0.12,
+      "CLI 额度时间取 stdout 的写入时间，保留退出前读数的年龄")
+    _ = try await client.fetchFromCLI(executable: executable)
+    try expect(
+      readInteger(at: versionCount) == 1 && readInteger(at: usageCount) == 2,
+      "同一 CLI 文件连续刷新复用能力探测")
+
+    try Data().write(to: failure)
+    let failed = try? await client.fetchFromCLI(executable: executable)
+    let backedOff = try? await client.fetchFromCLI(executable: executable)
+    try expect(
+      failed == nil && backedOff == nil
+        && readInteger(at: versionCount) == 1 && readInteger(at: usageCount) == 3,
+      "CLI 用量失败后退避，避免立即重启相同进程")
+
+    try FileManager.default.removeItem(at: executable)
+    let replaced = try fixture(version: "1.1.11-beta.1")
+    let unsupported = try? await client.fetchFromCLI(executable: replaced)
+    try expect(
+      unsupported == nil && readInteger(at: versionCount) == 2
+        && readInteger(at: usageCount) == 3,
+      "CLI 替换后立即重新检查版本，最低稳定版本以下仅探测能力")
+  }
+
+  private static func checkGeminiCLIDeadlineAndCancellation() async throws {
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let started = directory.appendingPathComponent("agy.pid")
+    let executable = try makeExecutable(
+      named: "agy-stalled", in: directory,
+      body: """
+        if [ "$1" = "--version" ]; then
+          /bin/sleep 1.2
+          printf '%s\\n' '1.1.11'
+          exit 0
+        fi
+        printf '%s\\n' "$$" > \(shellQuote(started.path))
+        exec /bin/sleep 20
+        """)
+    let bounded = AntigravityQuotaClient(hubTimeout: 1, cliTimeout: 2.3)
+    let timeoutStarted = ProcessInfo.processInfo.systemUptime
+    let timedOut = try? await bounded.fetchFromCLI(executable: executable)
+    let elapsed = ProcessInfo.processInfo.systemUptime - timeoutStarted
+    let usageStarted = readInteger(at: started) != nil
+    try expect(
+      timedOut == nil && usageStarted && elapsed < 3.1,
+      "Gemini CLI 版本与用量共用单次总时限（\(elapsed.formatted(.number.precision(.fractionLength(2)))) 秒，已启动用量 \(usageStarted)）")
+
+    try FileManager.default.removeItem(at: started)
+    let client = AntigravityQuotaClient(hubTimeout: 1, cliTimeout: 20)
+    let request = Task { try await client.fetchFromCLI(executable: executable) }
+    let pid = try await waitForProcess(at: started)
+    let cancelStarted = ProcessInfo.processInfo.systemUptime
+    request.cancel()
+    do {
+      _ = try await request.value
+      throw NetworkCheckFailure.assertion("Gemini CLI 取消应传给调用方")
+    } catch is CancellationError {
+      try expect(
+        kill(pid, 0) == -1 && ProcessInfo.processInfo.systemUptime - cancelStarted < 1,
+        "Gemini CLI 取消后快速回收用量读取进程")
+    }
+  }
+
+  private static func waitForProcess(at pidFile: URL) async throws -> Int32 {
+    for _ in 0..<300 {
+      if let value = readInteger(at: pidFile), let pid = Int32(exactly: value), pid > 0 {
+        return pid
+      }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    throw NetworkCheckFailure.assertion("等待隔离探针进程启动")
+  }
+
+  private static let geminiCLIReply =
+    #"{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.7}]}]}}}"#
 
   private static func checkFragmentedReplies() async throws {
     let directory = try makeTemporaryDirectory()

@@ -185,10 +185,13 @@ enum SharedQuotaChecks {
       "侧栏和菜单使用一致的 Codex 读数，规范化字段和数值后再共享")
 
     let attachedTokens = snapshot.attaching(tokenUsage: nil)
+    let attachedMetadata = attachedTokens.attaching(accountFingerprint: nil, rateLimitsJSON: nil)
     try check(
       attachedTokens.accountFingerprint == snapshot.accountFingerprint
-        && attachedTokens.rateLimitsJSON == snapshot.rateLimitsJSON,
-      "附加 Token 统计时保留 quota metadata"
+        && attachedTokens.rateLimitsJSON == snapshot.rateLimitsJSON
+        && snapshot.observedAt != nil && attachedTokens.observedAt == snapshot.observedAt
+        && attachedMetadata.observedAt == snapshot.observedAt,
+      "附加 Token 或共享 metadata 时保留额度观测时间"
     )
 
     let shared = SharedUsageSnapshot(
@@ -234,7 +237,8 @@ enum SharedQuotaChecks {
             "limitId": "codex",
             "primary": {
               "usedPercent": 12.5,
-              "windowDurationMins": 10080
+              "windowDurationMins": 10080,
+              "resetsAt": RESET_EPOCH
             }
           },
           "rateLimitResetCredits": {
@@ -273,16 +277,30 @@ enum SharedQuotaChecks {
         }
       }
       """#.replacingOccurrences(of: "\n", with: "")
-    func fixture(_ reply: String) throws -> URL {
+    func fixture(_ reply: String, delay: String = ":") throws -> URL {
+      let timedSummary = summary.replacingOccurrences(of: "RESET_EPOCH", with: "'\"$reset\"'")
+      let reset = delay == ":" ? "reset=1893456000" : """
+        previous=$(/bin/date +%s)
+        now=$previous
+        while [ "$now" = "$previous" ]; do
+          /bin/sleep 0.02
+          now=$(/bin/date +%s)
+        done
+        reset=$(( now + 1 ))
+        """
       let body = #"""
         while IFS= read -r line; do
           case "$line" in
             *'"method":"initialize"'*) printf '%s\n' '{"id":0,"result":{}}' ;;
             *'"method":"account/read"'*) printf '%s\n' '{"id":1,"result":{"account":{"type":"chatgpt","planType":"pro"}}}' ;;
-            *'"id":2'*) printf '%s\n' '\#(summary)' ;;
+            *'"id":2'*)
+              \#(reset)
+              printf '%s\n' '\#(timedSummary)'
+              ;;
             *'"id":3'*) printf '%s\n' '{"id":3,"result":{}}' ;;
             *'"id":4'*)
               echo requested >> \#(shellQuote(log.path))
+              \#(delay)
               printf '%s\n' '\#(reply)'
               ;;
           esac
@@ -290,8 +308,9 @@ enum SharedQuotaChecks {
         """#
       return try makeQuotaExecutable(in: root, body: body)
     }
-    let client = CodexAppServerClient(executableURL: try fixture(details), timeout: 3)
-    for _ in 0..<2 {
+    let client = CodexAppServerClient(
+      executableURL: try fixture(details, delay: "/bin/sleep 1.2"), timeout: 6)
+    for attempt in 0..<2 {
       let snapshot = try await client.fetchUsage()
       let json = snapshot.rateLimitsJSON ?? ""
       let quota = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
@@ -303,6 +322,17 @@ enum SharedQuotaChecks {
           && cards?["credits"] == nil && !json.contains("private-row"),
         "同账号重置卡只共享张数和最近有效到期信息，过滤已使用卡及私有 ID"
       )
+      if attempt == 0 {
+        try check(
+          snapshot.observedAt.map { observedAt in
+            snapshot.resetsAt.map { resetsAt in
+              observedAt < resetsAt && resetsAt <= Date()
+                && !UsageRefreshPolicy.isWindowFresh(observedAt: observedAt, resetsAt: resetsAt)
+            } ?? false
+          } ?? false,
+          "等待卡详情期间跨过重置，使用收到主额度时的观测时间并标记待核实"
+        )
+      }
     }
     let requests = try String(contentsOf: log, encoding: .utf8)
     try check(requests == "requested\n", "相同账号和张数复用有效期缓存")

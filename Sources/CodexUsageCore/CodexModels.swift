@@ -70,6 +70,20 @@ struct CodexRateLimitSnapshot: Decodable, Sendable {
   let primary: CodexRateLimitWindow?
   let secondary: CodexRateLimitWindow?
   let rateLimitReachedType: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case limitId, limitName, planType, primary, secondary, rateLimitReachedType
+  }
+
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    limitId = try fields.decodeIfPresent(String.self, forKey: .limitId)
+    limitName = try? fields.decode(String.self, forKey: .limitName)
+    planType = try? fields.decode(String.self, forKey: .planType)
+    primary = try? fields.decode(CodexRateLimitWindow.self, forKey: .primary)
+    secondary = try? fields.decode(CodexRateLimitWindow.self, forKey: .secondary)
+    rateLimitReachedType = try? fields.decode(String.self, forKey: .rateLimitReachedType)
+  }
 }
 
 struct CodexRateLimitWindow: Decodable, Sendable {
@@ -238,6 +252,7 @@ public struct UsageSnapshot: Sendable, Equatable {
   public let tokenUsage: TokenUsage?
   public let accountFingerprint: String?
   public let rateLimitsJSON: String?
+  public let observedAt: Date?
 
   public init(
     usedPercent: Double,
@@ -249,7 +264,8 @@ public struct UsageSnapshot: Sendable, Equatable {
     additionalWindows: [UsageWindow] = [],
     tokenUsage: TokenUsage? = nil,
     accountFingerprint: String? = nil,
-    rateLimitsJSON: String? = nil
+    rateLimitsJSON: String? = nil,
+    observedAt: Date? = nil
   ) {
     self.usedPercent = usedPercent
     self.windowDurationMinutes = windowDurationMinutes
@@ -261,6 +277,7 @@ public struct UsageSnapshot: Sendable, Equatable {
     self.tokenUsage = tokenUsage
     self.accountFingerprint = accountFingerprint
     self.rateLimitsJSON = rateLimitsJSON
+    self.observedAt = observedAt
   }
 
   public var remainingPercent: Double {
@@ -289,7 +306,8 @@ public struct UsageSnapshot: Sendable, Equatable {
       additionalWindows: additionalWindows,
       tokenUsage: tokenUsage,
       accountFingerprint: accountFingerprint,
-      rateLimitsJSON: rateLimitsJSON
+      rateLimitsJSON: rateLimitsJSON,
+      observedAt: observedAt
     )
   }
 
@@ -307,7 +325,8 @@ public struct UsageSnapshot: Sendable, Equatable {
       additionalWindows: additionalWindows,
       tokenUsage: tokenUsage,
       accountFingerprint: accountFingerprint,
-      rateLimitsJSON: rateLimitsJSON
+      rateLimitsJSON: rateLimitsJSON,
+      observedAt: observedAt
     )
   }
 }
@@ -326,8 +345,15 @@ public enum UsageRefreshPolicy {
   public static func isFresh(
     updatedAt: Date, resets: [Date], maxAge: TimeInterval, now: Date = Date()
   ) -> Bool {
-    let age = now.timeIntervalSince(updatedAt)
-    return age >= 0 && age < maxAge && !resets.contains { $0 > updatedAt && $0 <= now }
+    isWindowFresh(observedAt: updatedAt, resetsAt: resets.min(), maxAge: maxAge, now: now)
+  }
+
+  public static func isWindowFresh(
+    observedAt: Date?, resetsAt: Date?, maxAge: TimeInterval = 150, now: Date = Date()
+  ) -> Bool {
+    guard let observedAt else { return false }
+    let age = now.timeIntervalSince(observedAt)
+    return age >= -5 && age < maxAge && (resetsAt.map { $0 > now } ?? true)
   }
 }
 
@@ -341,9 +367,9 @@ public enum UsageSelectionError: LocalizedError, Equatable {
     case .noRateLimits:
       return "Codex 没有返回限额数据"
     case .noWeeklyWindow:
-      return "Codex 返回了限额数据，但没有找到周限额窗口"
+      return "Codex 返回了限额数据，但缺少有效的限额周期"
     case .missingUsagePercent:
-      return "周限额数据缺少使用百分比"
+      return "Codex 限额窗口缺少有效的使用百分比"
     }
   }
 }
@@ -356,27 +382,41 @@ public enum WeeklyUsageSelector {
     from result: RateLimitsReadResult,
     accountPlanType: String?
   ) throws -> UsageSnapshot {
+    try select(from: result, accountPlanType: accountPlanType, observedAt: nil)
+  }
+
+  public static func select(
+    from result: RateLimitsReadResult,
+    accountPlanType: String?,
+    observedAt: Date?
+  ) throws -> UsageSnapshot {
     guard let group = result.codex, group.limitId == nil || group.limitId == "codex" else {
       throw UsageSelectionError.noRateLimits
     }
 
     let windows = [group.primary, group.secondary].compactMap { $0 }
     guard !windows.isEmpty else { throw UsageSelectionError.noRateLimits }
-    let weekly = windows.filter { acceptedWindowRange.contains($0.windowDurationMins ?? 0) }
-    guard !weekly.isEmpty else { throw UsageSelectionError.noWeeklyWindow }
-    let usable = weekly.filter { $0.usedPercent != nil }
+    let timed = windows.enumerated().filter { $0.element.windowDurationMins != nil }
+    guard !timed.isEmpty else { throw UsageSelectionError.noWeeklyWindow }
+    let usable = timed.filter { $0.element.usedPercent != nil }
+    let weekly = usable.filter { acceptedWindowRange.contains($0.element.windowDurationMins ?? 0) }
+    let closestWeek = weekly.min {
+      abs(($0.element.windowDurationMins ?? 0) - weeklyWindowMinutes)
+        < abs(($1.element.windowDurationMins ?? 0) - weeklyWindowMinutes)
+    }
     guard
-      let chosen = usable.min(by: {
-        abs(($0.windowDurationMins ?? 0) - weeklyWindowMinutes)
-          < abs(($1.windowDurationMins ?? 0) - weeklyWindowMinutes)
-      }), let percent = chosen.usedPercent, let minutes = chosen.windowDurationMins
+      let chosen = closestWeek
+        ?? usable.first(where: { $0.element.windowDurationMins == 300 })
+        ?? usable.first,
+      let percent = chosen.element.usedPercent, let minutes = chosen.element.windowDurationMins
     else {
       throw UsageSelectionError.missingUsagePercent
     }
 
     let name = group.limitName ?? group.limitId ?? "codex"
-    let additional = windows.compactMap { window -> UsageWindow? in
-      guard let duration = window.windowDurationMins, !acceptedWindowRange.contains(duration),
+    let additional = usable.compactMap { index, window -> UsageWindow? in
+      guard index != chosen.offset, let duration = window.windowDurationMins,
+        !acceptedWindowRange.contains(duration),
         let used = window.usedPercent
       else { return nil }
       let reset = window.resetsAt.map(String.init) ?? "unknown"
@@ -391,11 +431,12 @@ public enum WeeklyUsageSelector {
     return UsageSnapshot(
       usedPercent: min(100, max(0, percent)),
       windowDurationMinutes: minutes,
-      resetsAt: chosen.resetsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) },
+      resetsAt: chosen.element.resetsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) },
       planType: accountPlanType ?? group.planType,
       limitName: name,
       reachedLimitType: group.rateLimitReachedType,
-      additionalWindows: additional
+      additionalWindows: additional,
+      observedAt: observedAt
     )
   }
 }
