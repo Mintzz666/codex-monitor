@@ -12,11 +12,10 @@ MODULES = [
     ("function installProjectColors() {", "\nfunction installThreadTokens() {", "source/project-colors.js"),
     ("function installThreadTokens() {", "\nfunction isMainWindow(target) {", "source/thread-tokens-ui.js"),
     ("class ThreadTokenReader {", "\nvar AGENT_VERSION = ", "source/thread-token-reader.js"),
-    ("function formatResetTime(seconds) {", "\nfunction durationLabel(", "source/reset-time-format.js"),
+    ("function buildQuotaModel(", "\nclass AppServerClient", "source/quota-display.js"),
 ]
 
-# Preserve runtime changes outside the separately maintained sidebar modules,
-# including the Gemini quota badge and its shared quota data path.
+# Preserve runtime changes outside the separately maintained sidebar modules.
 bundle = RUNTIME.read_text(encoding="utf-8")
 for start_marker, end_marker, source_name in MODULES:
     if bundle.count(start_marker) != 1:

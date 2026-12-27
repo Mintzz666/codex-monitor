@@ -16,7 +16,6 @@ ICON_PATH="$APP_DIR/Contents/Resources/AppIcon.icns"
 APP_EXECUTABLE="$APP_DIR/Contents/MacOS/$APP_NAME"
 WIDGET_EXECUTABLE="$WIDGET_DIR/Contents/MacOS/CodexMonitorWidget"
 BADGE_RESOURCES="$ROOT/Resources/CodexUsageBadge"
-PINNED_BADGE_SHA256="fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf"
 
 cd "$ROOT"
 
@@ -35,7 +34,7 @@ fi
 
 "$ROOT/Scripts/generate-project.sh"
 
-python3 "$ROOT/Scripts/verify_badge_bundle.py"
+PINNED_BADGE_SHA256="$(python3 "$ROOT/Scripts/verify_badge_bundle.py" --print-agent-sha256)"
 
 CHATGPT_NODE="${CODEX_BADGE_NODE:-/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node}"
 if [[ ! -x "$CHATGPT_NODE" ]]; then

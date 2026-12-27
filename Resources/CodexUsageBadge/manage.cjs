@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { execFileSync, spawn } = require('node:child_process');
-const { resolveCodexBin, isMainWindow } = require('./agent.cjs');
+const { resolveCodexBin, isMainWindow, UI_VERSIONS } = require('./agent.cjs');
 const {cleanupLegacyLauncher}=require('./macos/shortcuts.cjs');
 const home = os.homedir();
 const app = process.env.CODEX_BADGE_APP || ['/Applications/Codex.app','/Applications/ChatGPT.app',path.join(home,'Applications/Codex.app'),path.join(home,'Applications/ChatGPT.app')].find(candidate => { try { resolveCodexBin(undefined,candidate); return true; } catch { return false; } }) || '/Applications/Codex.app';
@@ -228,20 +228,23 @@ async function activate({allowRestart=false,foreground=false}={}) {
     try {
       const pages=await targets();
       const results=await Promise.all(pages.map(async t=>({target:t,status:await evaluate(t,'window.__codexUsageBadge?.status() ?? null'),colors:await evaluate(t,'window.__codexProjectColors?.status() ?? null'),tokens:await evaluate(t,'window.__codexThreadTokens?.status() ?? null')})));
-      const shown=results.filter(r=>r.status?.placed&&r.status.badgeCount===1&&r.status.version===52&&!r.status.stale&&Number.isFinite(r.status.updatedAt)&&Date.now()-r.status.updatedAt<150000&&r.colors?.version===5&&r.tokens?.version===13);
+      const shown=results.filter(r=>r.status?.placed&&r.status.badgeCount===1&&r.status.version===UI_VERSIONS.badge
+        &&r.colors?.version===UI_VERSIONS.projectColors&&r.tokens?.version===UI_VERSIONS.threadTokens);
       if(shown.length&&/state = running/.test(loaded(label)||'')) {
         uiWasShown=true;
-        const target=shown[0].target;
-        const current=await evaluate(target,'window.__codexUsageBadge.status()');
-        const readings=current.mode==='dual' ? current.rings ?? [] : [{label:current.windowLabel,percent:current.percent}];
-        if(!readings.some(r=>Number.isFinite(r.percent))) {
+        const verified=shown.find(r=>!r.status.stale);
+        if(!verified) {
           record({state:'ui_ready_waiting_for_usage',message:'侧栏已显示，正在等待实际额度读数'});
           await pause(2000);
           continue;
         }
+        const current=verified.status;
+        const codexReadings=current.mode==='dual' ? current.rings ?? [] : [{label:current.windowLabel||'Codex',percent:current.percent}];
+        const readings=[...codexReadings,current.geminiQuota?.fiveHour,current.geminiQuota?.weekly]
+          .filter(r=>Number.isFinite(r?.percent)).map(r=>`${r.label} 剩余 ${r.percent}%`);
         const {version:uiVersion,geminiQuota,...uiStatus}=current;
-        record({state:'ready',message:'侧栏额度、文件夹颜色和会话 Token 显示已启用',windows:shown.length,uiVersion,...uiStatus,projectColors:shown[0].colors,threadTokens:shown[0].tokens});
-        console.log(`安装成功：侧栏进度条已显示，${readings.map(r=>`${r.label} ${Number.isFinite(r.percent)?`剩余 ${r.percent}%`:'暂不可用'}`).join('，')}。`);
+        record({state:'ready',message:'侧栏额度、文件夹颜色和会话 Token 显示已启用',windows:shown.length,uiVersion,...uiStatus,projectColors:verified.colors,threadTokens:verified.tokens});
+        console.log(`安装成功：侧栏进度条已显示${readings.length ? `，${readings.join('，')}` : ''}。`);
         return;
       }
     } catch {}

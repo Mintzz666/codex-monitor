@@ -5,14 +5,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const agent = require('./agent.cjs');
 
 const SUPPORT = path.join(os.homedir(), 'Library/Application Support/CodexUsageBadge');
 const CHATGPT_APP = process.env.CODEX_BADGE_APP || '/Applications/ChatGPT.app';
 process.env.CODEX_BADGE_APP = CHATGPT_APP;
-const EXPECTED_BADGE_SHA256 = 'fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf';
-const UI_BADGE_VERSION = 52;
-const PROJECT_COLORS_VERSION = 5;
-const THREAD_TOKENS_VERSION = 13;
+const EXPECTED_BADGE_SHA256 = 'db8d79ed9dcfb79952540abba7ca85e833f559d4fb2a7a7bf3bddbebaf77fd3d';
+const { badge: UI_BADGE_VERSION, projectColors: PROJECT_COLORS_VERSION, threadTokens: THREAD_TOKENS_VERSION } = agent.UI_VERSIONS;
 
 function sha256(file) {
   try {
@@ -190,7 +189,7 @@ async function collectHealth() {
     cdpReachable = response.ok;
     if (response.ok) targets = await response.json();
   } catch {}
-  const pages = mainWindowTargets(targets, require('./agent.cjs'));
+  const pages = mainWindowTargets(targets, agent);
   const uiStatuses = await Promise.all(pages.map(readUIStatus));
   const injectedWindowCount = uiStatuses.filter(status => status
     && status.badgeReady

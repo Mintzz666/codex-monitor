@@ -1,5 +1,5 @@
 function installThreadTokens() {
-  const VERSION = 13;
+  const VERSION = 14;
   const KEY = '__codexThreadTokens';
   const ROW = '[data-app-action-sidebar-thread-row]';
   const TITLE = '[data-thread-title]';
@@ -12,11 +12,14 @@ function installThreadTokens() {
   window[KEY]?.destroy?.();
   let snapshot = { ok: false, totals: {}, projectNames: {}, checkedAt: null };
   let received = false;
+  let stale = false;
   let disposed = false;
   let refreshTimer = null;
+  let freshnessTimer = null;
   let tooltipTimer = null;
   let hovered = null;
   let pointer = null;
+  let requestedIds = [];
   const badges = new Map();
   const projectPalette = [
     ['red', '#cf4b43', '#ff5f57'], ['orange', '#b76c10', '#ff9f0a'], ['yellow', '#92700b', '#ffd60a'],
@@ -46,6 +49,14 @@ function installThreadTokens() {
     [${MARK}][data-level="2"] { background: var(--token-2); }
     [${MARK}][data-level="3"] { background: var(--token-3); }
     [${MARK}][data-level="4"] { background: var(--token-4); }
+    [${MARK}][data-state="unknown"], [${MARK}][data-state="stale"] {
+      background: transparent; border: 1px dashed var(--token-outline, #8b959f); }
+    ${projectPalette.map(([id, light, dark]) => `
+      [${MARK}][data-project-color="${id}"] { --token-outline: ${light}; }
+      html.dark [${MARK}][data-project-color="${id}"], html[data-theme="dark"] [${MARK}][data-project-color="${id}"] { --token-outline: ${dark}; }
+      @media (prefers-color-scheme: dark) {
+        html:not(.light):not([data-theme="light"]) [${MARK}][data-project-color="${id}"] { --token-outline: ${dark}; }
+      }`).join('\n')}
     ${projectPalette.flatMap(([id, light]) => shadeMix.map((mix, level) =>
       `[${MARK}][data-project-color="${id}"][data-level="${level}"] { background: color-mix(in srgb, ${light} ${mix}%, #ffffff); }`)).join('\n')}
     ${projectPalette.flatMap(([id, , dark]) => shadeMix.map((mix, level) =>
@@ -145,7 +156,6 @@ function installThreadTokens() {
   function reading(row) {
     const { id } = identity(row);
     if (!id) return { state: 'unknown', detail: '此会话暂无可读取的本地 Token 记录' };
-    const stale = Number.isFinite(snapshot.checkedAt) && Date.now() - snapshot.checkedAt > 30000;
     if (stale) return { state: 'stale', detail: 'Token 用量数据已过期，正在等待重新连接' };
     const total = snapshot.totals[id];
     if (!received) return { state: 'unknown', detail: '正在读取会话累计 Token' };
@@ -170,8 +180,11 @@ function installThreadTokens() {
       ? (assignment.ambiguous ? null : assignment.color)
       : (projectName ? window.__codexProjectColors?.colorForProjectName?.(projectName) : null);
     if (badge.textContent) badge.textContent = '';
-    const colorLevel = String(value.level ?? 0);
-    if (badge.dataset.level !== colorLevel) badge.dataset.level = colorLevel;
+    if (value.level === undefined) {
+      if (badge.hasAttribute('data-level')) badge.removeAttribute('data-level');
+    } else if (badge.dataset.level !== String(value.level)) {
+      badge.dataset.level = String(value.level);
+    }
     if (projectColor) {
       if (badge.dataset.projectColor !== projectColor) badge.dataset.projectColor = projectColor;
     } else if (badge.hasAttribute('data-project-color')) badge.removeAttribute('data-project-color');
@@ -189,6 +202,7 @@ function installThreadTokens() {
     if (!style.isConnected) (document.head ?? document.documentElement).append(style);
     if (!tooltip.isConnected) document.body.append(tooltip);
     const rows = [...document.querySelectorAll(ROW)];
+    requestedIds = [...new Set(rows.map(row => identity(row).id).filter(Boolean))].slice(0, 2000);
     projectAssignments = buildProjectAssignments(rows);
     const owned = new Set(badges.values());
     for (const badge of document.querySelectorAll(`[${MARK}]`)) if (!owned.has(badge)) badge.remove();
@@ -281,25 +295,42 @@ function installThreadTokens() {
     characterData: true,
     attributeFilter: ['data-app-action-sidebar-thread-row', 'data-app-action-sidebar-thread-id', 'data-app-action-sidebar-thread-host-id', 'data-app-action-sidebar-thread-kind',
       'data-app-action-sidebar-project-id', 'data-sidebar-project-kind', 'data-sidebar-project-container-id'] });
-  const freshnessTimer = setInterval(() => { for (const [row, badge] of badges) render(row, badge); }, 1000);
+  function repaint() { for (const [row, badge] of badges) render(row, badge); }
+  function scheduleFreshness(repaintValue = false) {
+    clearTimeout(freshnessTimer);
+    const expiresAt = Number.isFinite(snapshot.checkedAt) ? snapshot.checkedAt + 30000 : null;
+    const nextStale = expiresAt !== null && Date.now() >= expiresAt;
+    if (repaintValue || stale !== nextStale) {
+      stale = nextStale;
+      repaint();
+    }
+    if (expiresAt !== null && !nextStale) {
+      freshnessTimer = setTimeout(scheduleFreshness, Math.max(0, expiresAt - Date.now()));
+    }
+  }
+  function onVisibilityChange() { clearHover(); scheduleFreshness(); }
   // Capture before the native sidebar can stop bubbling; movement also repairs missed enters.
   document.addEventListener('pointerover', onPointer, true);
   document.addEventListener('pointermove', onPointer, true);
   document.addEventListener('pointerout', onOut, true);
   document.addEventListener('pointerdown', clearHover, true);
   document.addEventListener('keydown', onKey);
-  document.addEventListener('visibilitychange', clearHover);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   document.addEventListener('scroll', onLayout, true);
   window.addEventListener('resize', onLayout);
   window.addEventListener('blur', clearHover);
   window[KEY] = {
     version: VERSION, refresh,
-    requestedIds() { return [...new Set([...document.querySelectorAll(ROW)].map(row => identity(row).id).filter(Boolean))].slice(0, 2000); },
+    requestedIds() { return requestedIds; },
     update(next) {
       snapshot = { ok: next?.ok === true, checkedAt: Number.isFinite(next?.checkedAt) ? next.checkedAt : null,
         totals: next?.totals && typeof next.totals === 'object' ? next.totals : {},
         projectNames: next?.projectNames && typeof next.projectNames === 'object' ? next.projectNames : {} };
-      received = true; refresh();
+      received = true; scheduleFreshness(true);
+    },
+    renew(checkedAt) {
+      snapshot.checkedAt = Number.isFinite(checkedAt) ? checkedAt : null;
+      scheduleFreshness();
     },
     status() { return { version: VERSION, badges: [...badges.values()].filter(el => el.isConnected).length,
       available: [...badges.values()].filter(el => el.isConnected && el.dataset.state === 'ready').length,
@@ -318,10 +349,10 @@ function installThreadTokens() {
       projectColored: [...badges.values()].filter(el => el.isConnected && !!el.dataset.projectColor).length,
       source: 'local-session-total', checkedAt: snapshot.checkedAt, ok: snapshot.ok }; },
     destroy() {
-      disposed = true; observer.disconnect(); clearTimeout(refreshTimer); clearInterval(freshnessTimer); hideTooltip();
+      disposed = true; observer.disconnect(); clearTimeout(refreshTimer); clearTimeout(freshnessTimer); hideTooltip();
       document.removeEventListener('pointerover', onPointer, true); document.removeEventListener('pointermove', onPointer, true);
       document.removeEventListener('pointerout', onOut, true); document.removeEventListener('pointerdown', clearHover, true);
-      document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', clearHover);
+      document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisibilityChange);
       document.removeEventListener('scroll', onLayout, true); window.removeEventListener('resize', onLayout);
       window.removeEventListener('blur', clearHover);
       for (const badge of badges.values()) badge.remove(); badges.clear(); style.remove(); tooltip.remove(); delete window[KEY];

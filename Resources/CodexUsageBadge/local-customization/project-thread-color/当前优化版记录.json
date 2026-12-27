@@ -1,18 +1,22 @@
 {
-  "recorded_at": "2026-12-15",
+  "recorded_at": "2026-12-27",
   "product": "Codex Usage Badge",
   "upstream_release": "0.9.1",
-  "build_id": "mintzz-gemini-quota",
+  "build_id": "mintzz-independent-quota",
   "canonical_file": "agent-folder-color.cjs",
-  "sha256": "fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf",
-  "active_file": "../agent.cjs",
+  "sha256": "db8d79ed9dcfb79952540abba7ca85e833f559d4fb2a7a7bf3bddbebaf77fd3d",
+  "active_file": "../../agent.cjs",
   "features": [
     "Conversation markers inherit the exact containing project-folder color in ChatGPT and Codex views.",
     "Recent duplicate conversations inherit the folder color through their shared local thread ID when the association is unique.",
     "Five Token-usage shades remain visible across light and dark themes.",
     "ChatGPT Work conversation markers stay inline and keep their identity through title updates.",
     "The Gemini tooltip includes the Codex reset credit count and the earliest reported expiry in Singapore time.",
-    "The expanded sidebar shows short blue and lavender Gemini bars beside the native Codex and Skydive controls."
+    "The expanded sidebar shows short blue and lavender Gemini bars beside the native Codex and Skydive controls.",
+    "Codex account validation and v2 Gemini quota are independent, with renderer deadlines per window.",
+    "The renderer withholds a percentage after its reset time until a verified reading arrives.",
+    "Unknown and zero Tokens have distinct markers. An unchanged database revision renews freshness without repainting.",
+    "Reset labels default to Singapore Time and can follow the system time zone for a v2 snapshot."
   ],
   "default_restore_command": "恢复优化版.command",
   "manual_launch_command": "启动ChatGPT并加载外观.command",

@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = ROOT / "Resources" / "CodexUsageBadge"
 MANIFEST = BUNDLE / "manifest.json"
-PINNED_SHA256 = "fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf"
+PINNED_SHA256 = "db8d79ed9dcfb79952540abba7ca85e833f559d4fb2a7a7bf3bddbebaf77fd3d"
 
 
 def sha256(path: Path) -> str:
@@ -47,6 +47,8 @@ def make_manifest(files: dict[str, str]) -> dict[str, object]:
         raise ValueError("The local optimized-build record does not match the pinned hash.")
     if files.get("agent.cjs") != PINNED_SHA256:
         raise ValueError("The bundled agent.cjs does not match the pinned optimized build.")
+    if files.get("local-customization/project-thread-color/agent-folder-color.cjs") != PINNED_SHA256:
+        raise ValueError("The optimized restore copy does not match the pinned build.")
 
     runtime_files = RUNTIME_FILES
     missing = [name for name in PACKAGE_FILES if name not in files]
@@ -56,7 +58,7 @@ def make_manifest(files: dict[str, str]) -> dict[str, object]:
         "schemaVersion": 1,
         "product": "Codex Usage Badge",
         "upstreamVersion": "0.9.1",
-        "buildId": "mintzz-gemini-quota",
+        "buildId": record["build_id"],
         "pinnedAgentSHA256": PINNED_SHA256,
         "originalRepository": "https://github.com/jaykinhoo9/codex-usage-badge",
         "license": "MIT",
@@ -99,9 +101,12 @@ def main() -> int:
     parser.add_argument("--write", action="store_true", help="Regenerate the resource manifest after an intentional update.")
     parser.add_argument("--stage", type=Path, help="Stage runtime-only resources into a new directory.")
     parser.add_argument("--verify-package", type=Path, help="Verify staged runtime resources against source.")
+    parser.add_argument("--print-agent-sha256", action="store_true", help="Print the verified agent pin for packaging.")
     args = parser.parse_args()
-    if args.write and (args.stage or args.verify_package):
-        parser.error("--write cannot be combined with staging or package verification")
+    if args.write and (args.stage or args.verify_package or args.print_agent_sha256):
+        parser.error("--write must be used on its own")
+    if args.print_agent_sha256 and (args.stage or args.verify_package):
+        parser.error("--print-agent-sha256 must be used on its own")
 
     try:
         files = all_files()
@@ -114,6 +119,9 @@ def main() -> int:
         if current != expected:
             print("Badge resource manifest is stale or files have changed; review changes before packaging.", file=sys.stderr)
             return 1
+        if args.print_agent_sha256:
+            print(PINNED_SHA256)
+            return 0
         release_manifest = packaged_manifest(expected)
         if args.stage:
             stage_package(args.stage, release_manifest)

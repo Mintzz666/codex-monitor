@@ -51,7 +51,7 @@ static NSDictionary *argumentsState(pid_t pid) {
 static NSString *identity(NSRunningApplication *a) {
     return [NSString stringWithFormat:@"%d:%.0f", a.processIdentifier, a.launchDate.timeIntervalSince1970*1000];
 }
-static NSDictionary *snapshot(NSString *path) {
+static NSDictionary *applicationState(NSString *path) {
     NSMutableArray *apps = [NSMutableArray array];
     NSWorkspace *w = NSWorkspace.sharedWorkspace;
     for (NSRunningApplication *a in w.runningApplications) {
@@ -59,7 +59,13 @@ static NSDictionary *snapshot(NSString *path) {
         NSDictionary *args = argumentsState(a.processIdentifier);
         [apps addObject:@{@"pid":@(a.processIdentifier), @"key":identity(a), @"launchedAt":@(a.launchDate.timeIntervalSince1970*1000), @"finishedLaunching":@(a.finishedLaunching), @"argumentsKnown":args[@"known"], @"debugPort":args[@"port"] ?: NSNull.null}];
     }
-    return @{@"apps":apps, @"frontmostPid":@(w.frontmostApplication.processIdentifier), @"inputStamp":inputStamp(), @"inputIdleMs":@(inputIdleMs())};
+    return @{@"apps":apps, @"frontmostPid":@(w.frontmostApplication.processIdentifier)};
+}
+static NSDictionary *withInputState(NSDictionary *state) {
+    NSMutableDictionary *current = [state mutableCopy];
+    current[@"inputStamp"] = inputStamp();
+    current[@"inputIdleMs"] = @(inputIdleMs());
+    return current;
 }
 static void output(id object) {
     NSData *d = [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
@@ -105,30 +111,43 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc < 3) return 2;
     NSString *action=@(argv[1]), *path=canonical(@(argv[2]));
     if ([action isEqualToString:@"restore-dock"] && argc==4) { output(restoreDock(path,canonical(@(argv[3])))); return 0; }
-    if ([action isEqualToString:@"snapshot"]) { output(snapshot(path)); return 0; }
+    if ([action isEqualToString:@"snapshot"]) { output(withInputState(applicationState(path))); return 0; }
     if ([action isEqualToString:@"watch"]) {
         NSApplication *application=NSApplication.sharedApplication;
         [application setActivationPolicy:NSApplicationActivationPolicyProhibited];
         NSNotificationCenter *center=NSWorkspace.sharedWorkspace.notificationCenter;
         __block NSDictionary *previous=nil;
-        __block NSUInteger quietTicks=0;
-        void (^emit)(BOOL)=^(BOOL force){
-            NSDictionary *current=snapshot(path);
-            NSDictionary *identityState=@{@"apps":current[@"apps"],@"frontmostPid":current[@"frontmostPid"]};
-            if (force || ![identityState isEqual:previous] || ++quietTicks>=30) {
-                previous=identityState; quietTicks=0; output(current);
+        __block NSTimeInterval lastEmit=0;
+        void (^check)(BOOL)=^(BOOL force){
+            NSDictionary *state=applicationState(path);
+            NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+            if (force || ![state isEqual:previous] || now-lastEmit>=30) {
+                previous=state;
+                lastEmit=now;
+                output(withInputState(state));
             }
         };
         for (NSString *name in @[NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidActivateApplicationNotification]) {
             [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
                 NSRunningApplication *a=note.userInfo[NSWorkspaceApplicationKey];
-                if ([name isEqualToString:NSWorkspaceDidActivateApplicationNotification] || [canonical(a.bundleURL.path) isEqualToString:path]) emit(YES);
+                BOOL target=[canonical(a.bundleURL.path) isEqualToString:path];
+                if (target || [name isEqualToString:NSWorkspaceDidActivateApplicationNotification]) check(YES);
+                if (target && [name isEqualToString:NSWorkspaceDidLaunchApplicationNotification]) {
+                    // The running application list can lag the notification.
+                    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:NO block:^(NSTimer *timer){ (void)timer; check(NO); }];
+                }
             }];
         }
-        // Some builds omit workspace notifications. Check in this persistent native process;
-        // only changed app state (or a 30-second heartbeat) wakes the Node controller.
-        [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){ (void)timer; emit(NO); }];
-        emit(YES);
+        // Login restoration can overlap watcher startup and omit notifications.
+        // Once settled, only inspect app state every five seconds and sample input on output.
+        NSTimer *startup=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){ (void)timer; check(NO); }];
+        NSTimer *fallback=[NSTimer scheduledTimerWithTimeInterval:6 repeats:NO block:^(NSTimer *timer){
+            (void)timer;
+            [startup invalidate];
+            [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *poll){ (void)poll; check(NO); }].tolerance=0.25;
+        }];
+        fallback.tolerance=0.1;
+        check(YES);
         [application run]; return 0;
     }
     if ([action isEqualToString:@"quit"] && argc==6) {
@@ -143,7 +162,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         output(@{@"accepted":(safe && [a terminate]) ? @YES : @NO}); return 0;
     }
     if ([action isEqualToString:@"launch"] && argc==5) {
-        NSDictionary *current=snapshot(path);
+        NSDictionary *current=withInputState(applicationState(path));
         if ([current[@"apps"] count] || ![current[@"inputStamp"] isEqualToString:@(argv[3])] || [current[@"frontmostPid"] intValue]!=atoi(argv[4])) { output(@{@"launched":@NO}); return 0; }
         NSWorkspaceOpenConfiguration *config=NSWorkspaceOpenConfiguration.configuration;
         config.activates=NO; config.hides=YES; config.addsToRecentItems=NO;

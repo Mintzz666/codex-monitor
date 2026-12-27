@@ -24,6 +24,8 @@ function createBadgeDocument(height = 270) {
     }
 
     get children() { return this.childNodes; }
+    get parentNode() { return this.parentElement; }
+    get firstChild() { return this.childNodes[0] ?? null; }
     get isConnected() {
       let element = this;
       while (element) {
@@ -117,7 +119,15 @@ function createBadgeDocument(height = 270) {
       if (name === 'id') this.id = String(value);
     }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
-    removeAttribute(name) { this.attributes.delete(name); }
+    hasAttribute(name) { return this.attributes.has(name) || this.dataKey(name) in this.dataset; }
+    dataKey(name) { return name.startsWith('data-') ? name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase()) : ''; }
+    removeAttribute(name) { this.attributes.delete(name); delete this.dataset[this.dataKey(name)]; }
+    closest(selector) {
+      for (let node = this; node; node = node.parentElement) {
+        if (node.parentElement?.querySelectorAll(selector).includes(node)) return node;
+      }
+      return null;
+    }
     addEventListener(name, callback) {
       const callbacks = this.listeners.get(name) ?? [];
       callbacks.push(callback);
@@ -142,6 +152,7 @@ function createBadgeDocument(height = 270) {
         if (selector.startsWith('#')) return element.id === selector.slice(1);
         if (selector.startsWith('nav[')) return element.tagName === 'NAV' && element.getAttribute('data-app-navigation-rail') !== null;
         if (selector === '[role="meter"]') return element.getAttribute('role') === 'meter';
+        if (/^\[[-\w]+\]$/.test(selector)) return element.hasAttribute(selector.slice(1, -1));
         return false;
       };
       const found = [];
@@ -172,6 +183,7 @@ function createBadgeDocument(height = 270) {
   document = {
     hidden: false,
     createElement: tag => new FakeElement(tag),
+    createTreeWalker: () => ({ nextNode: () => null }),
     addEventListener() {},
     removeEventListener() {},
     querySelectorAll(selector) { return this.documentElement.querySelectorAll(selector); }
@@ -196,17 +208,41 @@ function createBadgeDocument(height = 270) {
   return { document, rail, footer, help };
 }
 
-function createBadgeRuntime(height = 270) {
+function fakeClock() {
+  let now = Date.UTC(2026, 0, 1, 3, 0);
+  let nextId = 0;
+  const timers = new Map();
+  return {
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, delay) { timers.set(++nextId, { fn, at: now + delay }); return nextId; },
+    clearTimeout(id) { timers.delete(id); },
+    advance(delay) {
+      const target = now + delay;
+      while (true) {
+        const pending = [...timers].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at);
+        if (!pending.length) break;
+        const [id, timer] = pending[0];
+        timers.delete(id);
+        now = timer.at;
+        timer.fn();
+      }
+      now = target;
+    }
+  };
+}
+
+function createBadgeRuntime(height = 270, clock) {
   const { document, rail, footer, help } = createBadgeDocument(height);
   const window = { addEventListener() {}, removeEventListener() {} };
   class Observer { observe() {} unobserve() {} disconnect() {} }
   const sandbox = {
     window, document, innerWidth: 320, innerHeight: height,
-    getComputedStyle: element => ({ visibility: 'visible', position: element.style.position ?? 'static' }),
+    getComputedStyle: element => ({ visibility: 'visible', position: element.style.position ?? 'static', display: 'inline' }),
     MutationObserver: Observer, ResizeObserver: Observer,
-    setInterval: () => 1, clearInterval() {}, setTimeout, clearTimeout
+    NodeFilter: { SHOW_TEXT: 4 },
+    setTimeout: (fn, delay) => setTimeout(fn, delay).unref(), clearTimeout, ...clock
   };
-  vm.runInNewContext(`(${agent.installUsageBadge.toString()})()`, sandbox);
+  vm.runInNewContext(`(${agent.installUsageBadge.toString()})(${agent.presentQuota.toString()}, ${agent.UI_VERSIONS.badge})`, sandbox);
   return { ...sandbox, rail, footer, help, badge: document.querySelectorAll('#codex-usage-badge')[0] };
 }
 
@@ -248,7 +284,7 @@ test('merge and display routing preserve fresh Gemini quota beside the Codex quo
   assert.equal(expired.geminiQuota, null);
 });
 
-test('combined pill keeps footer placement and accessibility, then clears stale Gemini and falls back to Codex', () => {
+test('combined pill keeps footer placement and accessibility through an independent Codex expiry and fallback', () => {
   const runtime = createBadgeRuntime();
   const api = runtime.window.__codexUsageBadge;
   const helpBefore = runtime.help.getBoundingClientRect();
@@ -265,7 +301,7 @@ test('combined pill keeps footer placement and accessibility, then clears stale 
     }
   });
   const combined = agent.formatRateLimits(response);
-  api.update({ ...combined, updatedAt: Date.now(), stale: false });
+  api.update(combined.model);
 
   assert.equal(runtime.badge.dataset.mode, 'combined');
   assert.equal(runtime.badge.parentElement, runtime.rail);
@@ -291,14 +327,16 @@ test('combined pill keeps footer placement and accessibility, then clears stale 
   runtime.badge.dispatch('keydown', { key: 'Escape' });
   assert.equal(tooltip.hidden, true);
 
-  api.update({ ...combined, updatedAt: Date.now() - 150_001, stale: false });
-  assert.equal(api.status().stale, true);
+  api.update({ ...combined.model, codex: { ...combined.model.codex, updatedAt: Date.now() - 150_001 } });
+  assert.equal(api.status().codexAvailable, false);
+  assert.equal(api.status().geminiAvailable, true);
+  assert.equal(api.status().stale, false);
   assert.equal(runtime.badge.dataset.mode, 'combined');
-  assert.deepEqual(runtime.badge.querySelectorAll('.gemini-value').map(element => element.style.opacity), ['0', '0']);
+  assert.deepEqual(runtime.badge.querySelectorAll('.gemini-value').map(element => element.style.opacity), ['1', '1']);
   assert.equal(runtime.badge.querySelector('.codex-number').textContent, '—');
-  assert.equal(runtime.badge.querySelectorAll('[role="meter"]')[0].getAttribute('aria-valuenow'), null);
+  assert.equal(runtime.badge.querySelector('.codex-summary').getAttribute('aria-valuenow'), null);
 
-  api.update(agent.formatRateLimits(codexPlus));
+  api.update(agent.formatRateLimits(codexPlus).model);
   assert.equal(runtime.badge.dataset.mode, 'dual');
   assert.equal(runtime.badge.querySelector('.usage-primary').querySelector('.usage-number').textContent, '36%');
   assert.equal(runtime.badge.querySelector('.usage-secondary').querySelector('.usage-number').textContent, '73%');
@@ -352,7 +390,7 @@ test('expanded footer shows reset cards on hover, drops stale details and surviv
     geminiQuota: {
     fiveHour: { remainingPercent: 0 }, weekly: { remainingPercent: 100 }, fetchedAt: Date.now()
   } });
-  api.update({ ...data, updatedAt: Date.now() });
+  api.update(data.model);
   assert.deepEqual(slot.children, [badge, ring]);
   const rows = badge.querySelectorAll('.gemini-footer-row');
   const readings = () => rows.map(row => row.querySelector('.gemini-percent').textContent);
@@ -366,7 +404,7 @@ test('expanded footer shows reset cards on hover, drops stale details and surviv
   await new Promise(resolve => setTimeout(resolve, 380));
   const tip = document.querySelectorAll('#codex-usage-tooltip')[0];
   assert.equal(tip.hidden, false);
-  assert.match(tip.textContent, /Gemini 5h额度.*\nGemini 周额度.*\nGemini 更新：.*SIN/);
+  assert.match(tip.textContent, /Gemini 5h额度.*\nGemini 周额度.*\nGemini 更新：.*SGT/);
   assert.match(tip.textContent, /Codex 重置卡：2 张可用\n最近到期：2038\/02\/02 01:35（新加坡时间）/);
   badge.dispatch('mouseleave');
   assert.equal(tip.hidden, true);
@@ -375,11 +413,11 @@ test('expanded footer shows reset cards on hover, drops stale details and surviv
   api.place();
   assert.deepEqual(slot.children, [badge, ring]);
   assert.equal(document.querySelectorAll('#codex-usage-badge').length, 1);
-  api.update({ ...data, updatedAt: Date.now() - 151000 });
+  api.update({ ...data.model, codex: { ...data.model.codex, updatedAt: Date.now() - 151000 } });
   assert.match(tip.textContent, /Codex 重置卡：暂不可用/);
   assert.doesNotMatch(tip.textContent, /2038|2 张/);
-  assert.deepEqual(readings(), ['—', '—']);
-  api.update(agent.formatRateLimits(codexPlus));
+  assert.deepEqual(readings(), ['0%', '100%']);
+  api.update(agent.formatRateLimits(codexPlus).model);
   assert.deepEqual(readings(), ['—', '—']);
   assert.deepEqual(rows.map(row => row.getAttribute('aria-valuenow')), [null, null]);
   api.destroy();
@@ -401,4 +439,133 @@ test('credit summaries distinguish zero, unavailable and incomplete details', ()
   assert.match(partial.lines[1], /已知最早到期/);
   assert.equal(cards({ availableCount: 1, detailsComplete: true }).lines[1], '有效期：长期有效');
   assert.equal(cards({ availableCount: 1, nextExpiresAt: 1234 }), null);
+});
+
+test('renderer hides each reset and expiry without receiving another bridge update', () => {
+  const clock = fakeClock();
+  const now = clock.Date.now();
+  const { badge, window } = createBadgeRuntime(270, clock);
+  const api = window.__codexUsageBadge;
+  const response = {
+    rateLimits: {
+      ...codexPlus.rateLimits,
+      primary: { ...codexPlus.rateLimits.primary, resetsAt: (now + 2000) / 1000 }
+    },
+    snapshotUpdatedAt: now - 140_000,
+    geminiQuota: {
+      fetchedAt: now - 135_000,
+      weekly: { remainingPercent: 62, resetsAt: now + 5000 },
+      fiveHour: { remainingPercent: 91 }
+    }
+  };
+  api.update(agent.formatRateLimits(response, now).model);
+  const codex = badge.querySelector('.codex-summary');
+  const geminiShort = badge.querySelector('.gemini-ring-five-hour');
+  const geminiWeek = badge.querySelector('.gemini-ring-weekly');
+  assert.equal(codex.getAttribute('aria-valuenow'), '36');
+  assert.equal(geminiWeek.getAttribute('aria-valuenow'), '62');
+
+  clock.advance(2000);
+  assert.equal(codex.getAttribute('aria-valuenow'), null);
+  assert.match(codex.getAttribute('aria-valuetext'), /等待核实/);
+  assert.doesNotMatch(codex.getAttribute('aria-valuetext'), /36%/);
+  assert.equal(geminiWeek.getAttribute('aria-valuenow'), '62');
+
+  clock.advance(3000);
+  assert.equal(geminiWeek.getAttribute('aria-valuenow'), null);
+  assert.match(geminiWeek.getAttribute('aria-valuetext'), /等待核实/);
+  assert.equal(geminiShort.getAttribute('aria-valuenow'), '91');
+
+  clock.advance(5000);
+  assert.equal(api.status().codexAvailable, false);
+  assert.equal(api.status().geminiAvailable, true);
+  assert.equal(geminiShort.getAttribute('aria-valuenow'), '91');
+
+  clock.advance(5000);
+  assert.equal(geminiShort.getAttribute('aria-valuenow'), null);
+  assert.equal(api.status().stale, true);
+  api.destroy();
+});
+
+test('Codex chooses the nearest 7-day reading and a Pro account can display just its 5h quota', () => {
+  const rateLimits = {
+    limitId: 'codex', planType: 'pro',
+    primary: { windowDurationMins: 8640, usedPercent: 45 },
+    secondary: { windowDurationMins: 10070, usedPercent: 70 }
+  };
+  assert.equal(agent.formatRateLimits({ rateLimits }).percent, 30);
+  rateLimits.secondary.windowDurationMins = 11520;
+  assert.equal(agent.formatRateLimits({ rateLimits }).percent, 55, 'the 6-day and 8-day endpoints are accepted');
+  rateLimits.primary.windowDurationMins = 300;
+  rateLimits.secondary.windowDurationMins = 8640 - 1;
+  const shortOnly = agent.formatRateLimits({ rateLimits });
+  assert.equal(shortOnly.percent, 55);
+  assert.equal(shortOnly.mode, 'single');
+  assert.equal(shortOnly.codexLabel, 'Codex 5h');
+});
+
+test('SGT is the default and local reset formatting is scoped to each update', () => {
+  const now = Date.UTC(2026, 0, 1, 15, 0);
+  const reset = Date.UTC(2026, 0, 1, 20, 0) / 1000;
+  const response = {
+    rateLimits: { limitId: 'codex', primary: { windowDurationMins: 300, usedPercent: 11, resetsAt: reset } },
+    rateLimitResetCredits: { availableCount: 1, nextExpiresAt: reset }
+  };
+  assert.match(agent.formatRateLimits(response, now).title, /1\/2 04:00 SGT/);
+  const local = agent.formatRateLimits({ ...response, usesLocalTime: true }, now);
+  assert.ok(local.title.includes(new Intl.DateTimeFormat().resolvedOptions().timeZone));
+  assert.doesNotMatch(local.title, /SGT|新加坡时间/);
+  assert.match(agent.formatRateLimits(response, now).resetCredits.lines[1], /新加坡时间/);
+});
+
+test('renewed quota freshness with identical readings does not repaint meter attributes', () => {
+  const clock = fakeClock();
+  const now = clock.Date.now();
+  const { badge, window } = createBadgeRuntime(270, clock);
+  const api = window.__codexUsageBadge;
+  const data = agent.formatRateLimits({ ...codexPlus, snapshotUpdatedAt: now }, now).model;
+  api.update(data);
+  let writes = 0;
+  const meter = badge.querySelector('.usage-primary');
+  const setAttribute = meter.setAttribute.bind(meter);
+  meter.setAttribute = (...args) => { writes++; setAttribute(...args); };
+  clock.advance(1000);
+  api.update({ ...data, codex: { ...data.codex, updatedAt: clock.Date.now() } });
+  assert.equal(writes, 0);
+  assert.equal(api.status().updatedAt, clock.Date.now());
+  api.destroy();
+});
+
+test('thread markers give unknown and real zero distinct states and expire without polling', () => {
+  const clock = fakeClock();
+  const runtime = createBadgeRuntime(270, clock);
+  const id = '00000000-0000-4000-8000-000000000001';
+  const row = runtime.document.createElement('div');
+  const title = runtime.document.createElement('span');
+  row.setAttribute('data-app-action-sidebar-thread-row', '');
+  row.setAttribute('data-app-action-sidebar-thread-id', 'local:' + id);
+  row.setAttribute('data-app-action-sidebar-thread-host-id', 'local');
+  row.setAttribute('data-app-action-sidebar-thread-kind', 'local');
+  title.setAttribute('data-thread-title', '');
+  row.append(title);
+  runtime.rail.append(row);
+  vm.runInNewContext(`(${agent.installThreadTokens.toString()})()`, runtime);
+  const api = runtime.window.__codexThreadTokens;
+  const marker = title.querySelector('[data-codex-thread-tokens]');
+  assert.deepEqual(Array.from(api.requestedIds()), [id]);
+  api.update({ ok: true, totals: {}, checkedAt: clock.Date.now() });
+  assert.equal(marker.dataset.state, 'unknown');
+  assert.equal(marker.dataset.level, undefined);
+  assert.match(marker.getAttribute('aria-label'), /暂无/);
+  api.update({ ok: true, totals: { [id]: 0 }, checkedAt: clock.Date.now() });
+  assert.equal(marker.dataset.state, 'ready');
+  assert.equal(marker.dataset.level, '0');
+  assert.equal(marker.getAttribute('aria-label'), '累计使用 0 Token');
+  clock.advance(30_000);
+  assert.equal(marker.dataset.state, 'stale');
+  assert.equal(marker.dataset.level, undefined);
+  api.renew(clock.Date.now());
+  assert.equal(marker.dataset.level, '0');
+  api.destroy();
+  runtime.window.__codexUsageBadge.destroy();
 });

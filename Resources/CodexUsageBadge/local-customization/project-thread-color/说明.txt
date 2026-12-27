@@ -1,15 +1,17 @@
 Codex Usage Badge 本机优化构建
 
-当前标准构建：mintzz-gemini-quota（上游 v0.9.1）
-SHA-256：fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf
-版本记录核验日期：2026-12-12
+当前标准构建：mintzz-independent-quota（上游 v0.9.1）
+SHA-256：db8d79ed9dcfb79952540abba7ca85e833f559d4fb2a7a7bf3bddbebaf77fd3d
+版本记录核验日期：2026-12-27
 详细版本记录：当前优化版记录.json
 
 功能：
+- Codex 与 Gemini 分别验证额度。每个窗口到达重置时点时显示「等待核实」，采样超过 150 秒后显示暂不可用。
+- 无本地 Token 数据的会话显示空心标记，明确记录为零的会话显示最浅实色。
 - 悬停在 Gemini 双横条上，查看可用 Codex 重置卡张数和最近到期时间（新加坡时间）。
 - 对话标记直接读取其所在文件夹的颜色；切换 ChatGPT 与 Codex 视图时按当前界面关系重新映射。
 - “最近”中的重复对话按相同会话 ID 继承已确认的文件夹颜色；关系不唯一时不猜测。
-- 保留 Token 用量深浅层级、ChatGPT Work 标记贴合标题的排版，以及重置时间的 SIN 标记。
+- 保留 Token 用量深浅层级、ChatGPT Work 标记贴合标题的排版，以及默认 SGT 的重置时间。
 
 更新后恢复此优化版：
 运行“恢复优化版.command”。脚本会核对固定 SHA-256，再替换 agent.cjs 并重启后台插件；不会退出 Codex/ChatGPT 客户端。

@@ -37,6 +37,12 @@ class BadgePackagingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bundle.verify_package(self.destination, self.expected)
 
+    def test_source_manifest_rejects_a_mismatched_restore_copy(self):
+        files = bundle.all_files()
+        files["local-customization/project-thread-color/agent-folder-color.cjs"] = "different"
+        with self.assertRaisesRegex(ValueError, "restore copy"):
+            bundle.make_manifest(files)
+
     def test_unexpected_history_file_is_rejected(self):
         (self.destination / "old-agent.cjs").write_text("// stale build")
         with self.assertRaises(ValueError):

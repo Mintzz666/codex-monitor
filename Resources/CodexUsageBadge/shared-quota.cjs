@@ -129,12 +129,9 @@ function collectRawAccountIds(value, output = []) {
 function stripPrivateIdentityFields(value) {
   if (Array.isArray(value)) return value.map(stripPrivateIdentityFields);
   if (!isRecord(value)) return value;
-  const clean = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (/^(?:account_?id|tokens)$/i.test(key)) continue;
-    clean[key] = stripPrivateIdentityFields(child);
-  }
-  return clean;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !/^(?:account_?id|tokens)$/i.test(key))
+    .map(([key, child]) => [key, stripPrivateIdentityFields(child)]));
 }
 
 function readPortPayload(port, options = {}) {
@@ -204,11 +201,14 @@ function cocoaDateToMilliseconds(value) {
   return Number.isSafeInteger(Math.round(milliseconds)) && milliseconds > 0 ? milliseconds : null;
 }
 
+function isFresh(timestamp, now) {
+  return timestamp !== null && timestamp <= now + 5_000 && now < timestamp + 150_000;
+}
+
 function validateGeminiQuota(quota, nowMilliseconds) {
   if (!isRecord(quota)) return null;
   const fetchedAt = cocoaDateToMilliseconds(quota.fetchedAt);
-  if (fetchedAt === null || nowMilliseconds - fetchedAt < -5_000
-    || nowMilliseconds - fetchedAt > 150_000) return null;
+  if (!isFresh(fetchedAt, nowMilliseconds)) return null;
   const readWindow = window => {
     if (!isRecord(window) || !Number.isFinite(window.remainingPercent)
       || window.remainingPercent < 0 || window.remainingPercent > 100) return null;
@@ -222,46 +222,67 @@ function validateGeminiQuota(quota, nowMilliseconds) {
   return weekly || fiveHour ? { weekly, fiveHour, fetchedAt } : null;
 }
 
+function validateCodex(snapshot, identity, nowMilliseconds) {
+  if (!isRecord(snapshot) || snapshot.quotaSourceVersion !== 1) return null;
+  if (!identity || !nonEmptyString(identity.accountId)) return null;
+
+  const expectedFingerprint = fingerprintForIdentity(identity.canonicalCodexHome, identity.accountId);
+  if (!expectedFingerprint || snapshot.accountFingerprint !== expectedFingerprint) return null;
+
+  const updatedAt = cocoaDateToMilliseconds(snapshot.updatedAt);
+  if (!isFresh(updatedAt, nowMilliseconds)) return null;
+
+  if (typeof snapshot.rateLimitsJSON !== 'string') return null;
+  try {
+    const response = JSON.parse(snapshot.rateLimitsJSON);
+    if (!isRecord(response) || !hasRealCodexWindow(response)) return null;
+    const rawAccountIds = collectRawAccountIds(response);
+    if (rawAccountIds.some(value => typeof value !== 'string' || value.trim() !== identity.accountId)) return null;
+
+    const validated = stripPrivateIdentityFields(response);
+    if (!Object.hasOwn(validated, 'rateLimits') && !Object.hasOwn(validated.rateLimitsByLimitId ?? {}, 'codex')) {
+      const { primary, secondary, limitId, planType } = validated;
+      validated.rateLimits = { primary, secondary, limitId, planType };
+    }
+    validated.snapshotUpdatedAt = updatedAt;
+    for (const key of ['bridgeVersion', 'geminiQuota', 'languageCode', 'usesLocalTime']) delete validated[key];
+    return validated;
+  } catch {
+    return null;
+  }
+}
+
 function validatePayload(text, identity, nowMilliseconds = Date.now()) {
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_PAYLOAD_BYTES) return null;
-
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch {
     return null;
   }
+  if (!isRecord(parsed)) return null;
+
+  if (Object.hasOwn(parsed, 'bridgeVersion')) {
+    if (parsed.bridgeVersion !== 2) return null;
+    const codex = validateCodex(parsed.snapshot, identity, nowMilliseconds);
+    const gemini = validateGeminiQuota(parsed.geminiQuota, nowMilliseconds);
+    if (!codex && !gemini) return null;
+    return {
+      ...codex,
+      bridgeVersion: 2,
+      geminiQuota: gemini,
+      languageCode: typeof parsed.languageCode === 'string' && /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(parsed.languageCode)
+        ? parsed.languageCode : null,
+      usesLocalTime: parsed.usesLocalTime === true
+    };
+  }
 
   const snapshot = payloadSnapshot(parsed);
-  if (!snapshot || snapshot.quotaSourceVersion !== 1) return null;
-  if (!identity || !nonEmptyString(identity.accountId)) return null;
-
-  const expectedFingerprint = fingerprintForIdentity(identity.canonicalCodexHome, identity.accountId);
-  if (!expectedFingerprint || snapshot.accountFingerprint !== expectedFingerprint) return null;
-
-  if (typeof snapshot.updatedAt !== 'number' || !Number.isFinite(snapshot.updatedAt)) return null;
-  const updatedAtUnixSeconds = snapshot.updatedAt + COCOA_EPOCH_OFFSET_SECONDS;
-  const ageSeconds = nowMilliseconds / 1000 - updatedAtUnixSeconds;
-  if (ageSeconds < -5 || ageSeconds > 150) return null;
-
-  if (typeof snapshot.rateLimitsJSON !== 'string') return null;
-  let response;
-  try {
-    response = JSON.parse(snapshot.rateLimitsJSON);
-  } catch {
-    return null;
-  }
-  if (!isRecord(response) || !hasRealCodexWindow(response)) return null;
-
-  const rawAccountIds = collectRawAccountIds(response);
-  if (rawAccountIds.some(value => typeof value !== 'string' || value.trim() !== identity.accountId)) return null;
-
-  const validated = stripPrivateIdentityFields(response);
-  validated.snapshotUpdatedAt = updatedAtUnixSeconds * 1000;
-  delete validated.geminiQuota;
-  const geminiQuota = validateGeminiQuota(snapshot.geminiQuota, nowMilliseconds);
-  if (geminiQuota) validated.geminiQuota = geminiQuota;
-  return validated;
+  const codex = validateCodex(snapshot, identity, nowMilliseconds);
+  if (!codex) return null;
+  const gemini = validateGeminiQuota(snapshot.geminiQuota, nowMilliseconds);
+  if (gemini) codex.geminiQuota = gemini;
+  return codex;
 }
 
 async function readSharedQuota(options = {}) {
@@ -286,28 +307,29 @@ async function readSharedQuota(options = {}) {
   };
 
   const initial = resolveIdentityState();
-  if (!initial) throw new Error('Current Codex account identity is unavailable');
-
-  const ensureSameIdentity = () => {
-    const current = resolveIdentityState();
-    if (!current || current.fingerprint !== initial.fingerprint) {
-      throw new Error('Current Codex account identity changed during shared quota read');
-    }
-  };
+  let identityChanged = false;
+  const sameIdentity = () => initial && resolveIdentityState()?.fingerprint === initial.fingerprint;
+  const readPayload = options.readPayload ?? readPortPayload;
 
   const ports = Array.isArray(options.ports) ? options.ports : DEFAULT_PORTS;
   for (const port of ports) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-    const text = await readPortPayload(port, { timeoutMs: options.timeoutMs });
+    const text = await readPayload(port, { timeoutMs: options.timeoutMs });
     if (text === null) continue;
-    ensureSameIdentity();
+    if (initial && !sameIdentity()) identityChanged = true;
     const now = typeof options.now === 'function' ? options.now() : Date.now();
-    const response = validatePayload(text, initial.identity, now);
+    const identity = identityChanged ? null : initial?.identity;
+    let response = validatePayload(text, identity, now);
     if (response) {
-      ensureSameIdentity();
-      return response;
+      if (identity && !sameIdentity()) {
+        identityChanged = true;
+        response = validatePayload(text, null, now);
+      }
+      if (response) return response;
     }
   }
+  if (identityChanged) throw new Error('Current Codex account identity changed during shared quota read');
+  if (!initial) throw new Error('Current Codex account identity is unavailable');
   throw new Error('No fresh, valid Monitor quota snapshot is available');
 }
 
@@ -346,7 +368,7 @@ function installSharedQuotaAdapter(AppServerClient, options = {}) {
     const inFlight = Promise.resolve().then(() => readSharedQuota(options)).then(response => {
       if (state.generation !== generation) throw new Error('Shared quota read was stopped');
       const merged = mergeRateLimitsResponse(null, response);
-      if (!isRecord(merged) || !hasRealCodexWindow(merged)) {
+      if (!isRecord(merged) || (!hasRealCodexWindow(merged) && !(merged.bridgeVersion === 2 && merged.geminiQuota))) {
         throw new Error('No fresh, valid Monitor quota snapshot is available');
       }
       client.child = null;

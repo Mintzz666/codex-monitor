@@ -15,15 +15,14 @@ const {
   PORT_TIMEOUT_MS,
   currentFingerprint,
   fingerprintForIdentity,
-  installSharedQuotaAdapter
+  installSharedQuotaAdapter,
+  readSharedQuota,
+  validatePayload
 } = require('../Resources/CodexUsageBadge/shared-quota.cjs');
 
-const PINNED_AGENT_SHA256 = 'fca250cf25cf54df84297e02ba1c15d05409af65f35ac7c66b5c875c61749ddf';
-const FUNCTION_SHA256 = {
-  installProjectColors: '317b03ec71c69152a483a74339261bc3af5862e347cedda2e302add33d111506',
-  installThreadTokens: '8e2418e4906e9b8ab1b7163f03dc2d0312140237da16125a8c3f0ddcbd8409a7',
-  ThreadTokenReader: '441b591c5cf4f08b4092de4c2e43d34dc6bae659a29e1b58961e63703816d657'
-};
+const APPEARANCE = path.resolve(__dirname, '../Resources/CodexUsageBadge');
+const PINNED_AGENT_SHA256 = require(path.join(APPEARANCE, 'manifest.json')).pinnedAgentSHA256;
+const PROJECT_COLORS_SHA256 = '317b03ec71c69152a483a74339261bc3af5862e347cedda2e302add33d111506';
 const NOW = Date.UTC(2026, 9, 29, 12, 0, 0);
 const COCOA_EPOCH_OFFSET_SECONDS = 978307200;
 
@@ -527,13 +526,135 @@ test('shared mode never invokes app-server start, refresh, or request methods', 
   assert.equal(client.child, null);
 });
 
-test('keeps the pinned canonical agent, thread-token, and project-color functions unchanged', () => {
-  const activePath = path.resolve(__dirname, '../Resources/CodexUsageBadge/agent.cjs');
-  const agentHash = crypto.createHash('sha256').update(fs.readFileSync(activePath)).digest('hex');
-  assert.equal(agentHash, PINNED_AGENT_SHA256);
-
-  for (const [name, expectedHash] of Object.entries(FUNCTION_SHA256)) {
-    const actualHash = crypto.createHash('sha256').update(String(agent[name])).digest('hex');
-    assert.equal(actualHash, expectedHash, name + ' changed');
+test('keeps the pinned canonical agent and unchanged project-color function', () => {
+  for (const file of ['agent.cjs', 'local-customization/project-thread-color/agent-folder-color.cjs']) {
+    assert.equal(crypto.createHash('sha256').update(fs.readFileSync(path.join(APPEARANCE, file))).digest('hex'), PINNED_AGENT_SHA256);
   }
+  const projectColorsHash = crypto.createHash('sha256').update(String(agent.installProjectColors)).digest('hex');
+  assert.equal(projectColorsHash, PROJECT_COLORS_SHA256);
+});
+
+function versionTwo(snapshot, geminiQuota, preferences = {}) {
+  return encoded({ bridgeVersion: 2, snapshot, geminiQuota, languageCode: 'zh-Hans', ...preferences });
+}
+
+function fixtureGemini(fetchedAt = NOW / 1000 - COCOA_EPOCH_OFFSET_SECONDS) {
+  return { fetchedAt, fiveHour: { remainingPercent: 0, resetsAt: fetchedAt + 1800 } };
+}
+
+test('offline v2 accepts fresh Gemini with no Codex identity and ignores Gemini tucked into the Codex snapshot', () => {
+  const home = createCodexHome();
+  try {
+    const gemini = fixtureGemini();
+    const response = validatePayload(versionTwo(null, gemini, { usesLocalTime: true }), null, NOW);
+    assert.equal(response.snapshotUpdatedAt, undefined);
+    assert.equal(response.languageCode, 'zh-Hans');
+    assert.equal(response.usesLocalTime, true);
+    assert.equal(response.geminiQuota.fiveHour.remainingPercent, 0);
+    assert.equal(response.geminiQuota.fiveHour.resetsAt, NOW + 1_800_000);
+    assert.equal(response.geminiQuota.weekly, null);
+    assert.equal(validatePayload(versionTwo(null, gemini, { bridgeVersion: 3 }), null, NOW), null);
+
+    const snapshot = sharedSnapshot(home.home, 'fixture-account', { extra: { geminiQuota: gemini } });
+    assert.equal(validatePayload(versionTwo(snapshot, null), null, NOW), null);
+    const identity = { canonicalCodexHome: fs.realpathSync.native(home.home), accountId: 'fixture-account' };
+    const codexOnly = validatePayload(versionTwo(snapshot, null), identity, NOW);
+    assert.equal(codexOnly.geminiQuota, null);
+    assert.equal(codexOnly.rateLimits.primary.usedPercent, 32);
+  } finally {
+    home.cleanup();
+  }
+});
+
+test('offline v2 independently validates both providers at the expiry and future boundaries', () => {
+  const home = createCodexHome();
+  try {
+    const identity = { canonicalCodexHome: fs.realpathSync.native(home.home), accountId: 'fixture-account' };
+    const time = NOW / 1000 - COCOA_EPOCH_OFFSET_SECONDS;
+    for (const age of [-5.001, -5, 149.999, 150]) {
+      const valid = age >= -5 && age < 150;
+      const snapshot = sharedSnapshot(home.home, identity.accountId, { updatedAt: time - age });
+      const codexCheck = validatePayload(versionTwo(snapshot, fixtureGemini()), identity, NOW);
+      assert.equal(Number.isFinite(codexCheck.snapshotUpdatedAt), valid);
+      assert.equal(codexCheck.geminiQuota.fiveHour.remainingPercent, 0);
+
+      const fresh = sharedSnapshot(home.home, identity.accountId);
+      const geminiCheck = validatePayload(versionTwo(fresh, fixtureGemini(time - age)), identity, NOW);
+      assert.equal(!!geminiCheck.geminiQuota, valid);
+      assert.equal(geminiCheck.rateLimits.primary.usedPercent, 32);
+    }
+  } finally {
+    home.cleanup();
+  }
+});
+
+test('offline legacy snapshot requires a matching Codex identity for both direct and wrapped payloads', () => {
+  const home = createCodexHome();
+  try {
+    const identity = { canonicalCodexHome: fs.realpathSync.native(home.home), accountId: 'fixture-account' };
+    const snapshot = sharedSnapshot(home.home, identity.accountId, { rawAccountId: identity.accountId });
+    for (const payload of [{ ...snapshot, geminiQuota: fixtureGemini() }, { snapshot, geminiQuota: fixtureGemini() }]) {
+      const response = validatePayload(encoded(payload), identity, NOW);
+      assert.equal(response.geminiQuota.fiveHour.remainingPercent, 0);
+      assert.equal(response.accountId, undefined);
+      assert.equal(validatePayload(encoded(payload), null, NOW), null);
+      assert.equal(validatePayload(encoded(payload), { ...identity, accountId: 'other-account' }, NOW), null);
+    }
+
+    const direct = sharedSnapshot(home.home, identity.accountId, {
+      rateLimitsJSON: encoded(quotaResponse().rateLimits)
+    });
+    assert.equal(validatePayload(encoded(direct), identity, NOW).rateLimits.primary.usedPercent, 32);
+  } finally {
+    home.cleanup();
+  }
+});
+
+test('offline account changes during a bridge read strip all Codex data and keep only v2 Gemini', async t => {
+  const home = createCodexHome();
+  t.after(() => home.cleanup());
+  home.writeAuth('first-fixture-account');
+  const snapshot = sharedSnapshot(home.home, 'first-fixture-account');
+  const client = new TrapAppServerClient();
+  let reply = versionTwo(snapshot, fixtureGemini());
+  const seen = [];
+  const uninstall = createAdapter(client, home.home, [1234], {
+    readPayload: async () => {
+      home.writeAuth('second-fixture-account');
+      return reply;
+    }
+  });
+  t.after(uninstall);
+  client.on('rate-limits', data => seen.push(data));
+  await client.start();
+  assert.equal(client.rateLimits.rateLimits, null);
+  assert.equal(client.rateLimits.snapshotUpdatedAt, undefined);
+  assert.equal(client.rateLimits.geminiQuota.fiveHour.remainingPercent, 0);
+  assert.equal(client.originalStartCalls, 0);
+  assert.equal(seen.length, 1);
+
+  reply = versionTwo(sharedSnapshot(home.home, 'second-fixture-account', { rawAccountId: 'conflicting-fixture-id' }), fixtureGemini());
+  await client.refresh();
+  assert.equal(client.rateLimits.rateLimits, null);
+  assert.equal(client.rateLimits.geminiQuota.fiveHour.remainingPercent, 0);
+
+  reply = encoded({ ...snapshot, geminiQuota: fixtureGemini() });
+  await assert.rejects(client.refresh(), /No fresh, valid Monitor quota snapshot/);
+  assert.equal(client.rateLimits, null);
+  assert.equal(seen.length, 2);
+});
+
+test('offline bridge reader skips a malformed port before finding the v2 answer', async () => {
+  const ports = [];
+  const snapshot = await readSharedQuota({
+    ports: [1234, 1235],
+    resolveIdentity: () => null,
+    now: () => NOW,
+    readPayload: async port => {
+      ports.push(port);
+      return port === 1234 ? '{bad json' : versionTwo(null, fixtureGemini());
+    }
+  });
+  assert.deepEqual(ports, [1234, 1235]);
+  assert.equal(snapshot.geminiQuota.fiveHour.remainingPercent, 0);
 });

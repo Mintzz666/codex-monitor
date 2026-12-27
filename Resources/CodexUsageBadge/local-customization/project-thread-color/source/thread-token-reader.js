@@ -1,6 +1,7 @@
 class ThreadTokenReader {
   constructor({ home = process.env.CODEX_HOME || require('node:path').join(require('node:os').homedir(), '.codex') } = {}) {
     this.home = home;
+    this.cache = null;
   }
   read(ids) {
     const checkedAt = Date.now();
@@ -15,9 +16,25 @@ class ThreadTokenReader {
       // Follow the latest local state database; never fall back to an older account snapshot.
       const file = fs.readdirSync(this.home).filter(name => /^state_\d+\.sqlite$/.test(name))
         .sort((a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))[0];
-      if (!file) return { ok: false, totals, projectNames, checkedAt };
+      if (!file) {
+        this.cache = null;
+        return { ok: false, totals, projectNames, checkedAt };
+      }
+      const databasePath = path.join(this.home, file);
+      const revision = [databasePath, databasePath + '-wal'].map(candidate => {
+        const status = fs.statSync(candidate, { bigint: true, throwIfNoEntry: false });
+        return status ? `${status.dev}:${status.ino}:${status.size}:${status.mtimeNs}:${status.ctimeNs}` : '';
+      }).join('/');
+      const requestKey = requested.sort().join(',');
+      const cached = this.cache;
+      // The WAL may carry the latest commit. Bound reuse even when file metadata is unchanged.
+      if (cached && cached.file === file && cached.revision === revision && cached.requestKey === requestKey
+        && checkedAt >= cached.snapshot.checkedAt && checkedAt - cached.snapshot.checkedAt < 25000) {
+        return { ...cached.snapshot, checkedAt };
+      }
+      this.cache = null;
       const { DatabaseSync } = require('node:sqlite');
-      db = new DatabaseSync(path.join(this.home, file), { readOnly: true, timeout: 200 });
+      db = new DatabaseSync(databasePath, { readOnly: true, timeout: 200 });
       // Read only token counts, cwd/project IDs, and project roots. Never read titles,
       // messages, auth, or conversation bodies.
       const threadColumns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(row => row.name));
@@ -65,8 +82,11 @@ class ThreadTokenReader {
           if (projectName) projectNames[row.id] = projectName;
         }
       }
-      return { ok: true, totals, projectNames, checkedAt };
+      const snapshot = { ok: true, totals, projectNames, checkedAt };
+      this.cache = { file, revision, requestKey, snapshot };
+      return snapshot;
     } catch {
+      this.cache = null;
       return { ok: false, totals: Object.create(null), projectNames: Object.create(null), checkedAt };
     } finally { try { db?.close(); } catch {} }
   }
@@ -78,13 +98,23 @@ async function refreshThreadTokens(injector, reader) {
     try {
       const result = await session.evaluate('window.__codexThreadTokens?.requestedIds() ?? []');
       const ids = result?.result?.value;
-      return { session, ids: Array.isArray(ids) ? ids : [] };
-    } catch { return { session, ids: [] }; }
+      return Array.isArray(ids) ? { session, ids } : null;
+    } catch { return null; }
   }));
-  const snapshot = reader.read(requests.flatMap(r => r.ids));
-  await Promise.all(requests.map(async ({ session, ids }) => {
+  const active = requests.filter(Boolean);
+  if (!active.length) return;
+  const snapshot = reader.read(active.flatMap(r => r.ids));
+  await Promise.all(active.map(async ({ session, ids }) => {
     const totals = Object.fromEntries(ids.filter(id => Object.hasOwn(snapshot.totals, id)).map(id => [id, snapshot.totals[id]]));
     const projectNames = Object.fromEntries(ids.filter(id => Object.hasOwn(snapshot.projectNames, id)).map(id => [id, snapshot.projectNames[id]]));
-    try { await session.evaluate(`window.__codexThreadTokens?.update(${JSON.stringify({ ...snapshot, totals, projectNames })})`); } catch {}
+    const data = { ok: snapshot.ok, totals, projectNames };
+    const key = JSON.stringify(data);
+    const action = key === session.threadTokenKey
+      ? `renew(${JSON.stringify(snapshot.checkedAt)})`
+      : `update(${JSON.stringify({ ...data, checkedAt: snapshot.checkedAt })})`;
+    try {
+      await session.evaluate(`window.__codexThreadTokens?.${action}`);
+      session.threadTokenKey = key;
+    } catch {}
   }));
 }
