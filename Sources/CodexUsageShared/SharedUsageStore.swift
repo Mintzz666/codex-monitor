@@ -3,7 +3,7 @@ import Foundation
 
 // The private file is 0600 from creation, even with the normal GUI
 // process umask. Publish only a complete encoding on the same volume.
-private func savePrivateData(_ data: Data, to destination: URL) throws {
+func savePrivateData(_ data: Data, to destination: URL) throws {
   let temporary = destination.deletingLastPathComponent()
     .appendingPathComponent(".snapshot-" + UUID().uuidString)
   let fd = Darwin.open(temporary.path, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -93,12 +93,12 @@ public struct SharedUsageStore {
   /// A reachable Monitor can explicitly clear the current account's data.
   /// Only a disconnected widget falls back to its last local reading.
   public func widgetSnapshot(after payload: LocalUsageSnapshotPayload?) -> SharedUsageSnapshot? {
-    guard let payload else { return load()?.withoutQuotaMetadata() }
+    guard let payload else { return load()?.withoutQuotaMetadata(cached: true) }
     guard let snapshot = payload.snapshot?.withoutQuotaMetadata() else {
       try? clear()
       return nil
     }
-    try? save(snapshot)
+    if snapshot != load() { try? save(snapshot) }
     return snapshot
   }
 }
@@ -107,7 +107,10 @@ public struct SharedWidgetPreferences: Codable, Equatable, Sendable {
   public let languageCode: String
   public let subscriptionID: String?
 
-  public init(languageCode: String, subscriptionID: String? = nil) {
+  public let clock: MonitorClock?
+
+  public init(languageCode: String, subscriptionID: String? = nil, clock: MonitorClock? = nil) {
+    self.clock = clock
     self.languageCode = languageCode
     self.subscriptionID = subscriptionID
   }

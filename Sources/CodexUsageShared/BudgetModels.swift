@@ -83,6 +83,7 @@ public struct BudgetPlanProgress: Equatable, Sendable {
   public let consumedPercent: Double?
   public let budgetRemainingPercent: Double?
   public let suggestedRatePerHour: Double?
+  public let projectedRemaining: ClosedRange<Double>?
   public let risk: BudgetPlanRisk
 }
 
@@ -93,6 +94,7 @@ public enum BudgetAlertKind: String, CaseIterable, Codable, Sendable {
   case verifiedReset
   case unavailable
   case cardExpiry
+  case planPace
   case planReserve
   case planEnded
 }

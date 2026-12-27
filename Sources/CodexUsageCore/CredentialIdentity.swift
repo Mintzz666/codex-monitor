@@ -82,10 +82,11 @@ public struct CredentialIdentity: Equatable, Sendable,
 
     let nestedAccountID = (auth["tokens"] as? [String: Any])?["account_id"] as? String
     let rootAccountID = auth["account_id"] as? String
-    guard let accountID = [nestedAccountID, rootAccountID]
-      .compactMap({ $0 })
-      .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-      .first(where: { !$0.isEmpty })
+    guard
+      let accountID = [nestedAccountID, rootAccountID]
+        .compactMap({ $0 })
+        .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        .first(where: { !$0.isEmpty })
     else {
       return nil
     }

@@ -77,7 +77,9 @@ public struct AntigravityQuotaClient: Sendable {
       let hasUnknownFields: Bool
       let hasConflictingID: Bool
 
-      private static let knownKeys: Set = ["bucketId", "id", "window", "remainingFraction", "resetTime"]
+      private static let knownKeys: Set = [
+        "bucketId", "id", "window", "remainingFraction", "resetTime",
+      ]
 
       init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: AnyKey.self)
@@ -88,7 +90,8 @@ public struct AntigravityQuotaClient: Sendable {
         remainingFraction = Field(fields, "remainingFraction")
         resetTime = Field(fields, "resetTime")
         hasUnknownFields = fields.allKeys.contains { !Self.knownKeys.contains($0.stringValue) }
-        hasConflictingID = !canonicalID.isMissing && !alternateID.isMissing
+        hasConflictingID =
+          !canonicalID.isMissing && !alternateID.isMissing
           && canonicalID.value != alternateID.value
       }
     }
@@ -113,7 +116,8 @@ public struct AntigravityQuotaClient: Sendable {
   }
 
   private enum Field<Value: Decodable> {
-    case missing, invalid, present(Value)
+    case missing, invalid
+    case present(Value)
 
     init(_ fields: KeyedDecodingContainer<AnyKey>, _ name: String) {
       let key = AnyKey(stringValue: name)
@@ -352,10 +356,12 @@ public struct AntigravityQuotaClient: Sendable {
   private static func supportsUsage(_ data: Data) throws -> Bool {
     let version = String(decoding: data, as: UTF8.self)
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    guard version.range(
-      of: #"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"#,
-      options: .regularExpression
-    ) != nil else { throw Failure.unreadableQuota }
+    guard
+      version.range(
+        of: #"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"#,
+        options: .regularExpression
+      ) != nil
+    else { throw Failure.unreadableQuota }
     let withoutBuild = version.split(separator: "+", maxSplits: 1)[0]
     let parts = withoutBuild.split(separator: "-", maxSplits: 1)
     let components = parts[0].split(separator: ".").compactMap { Int($0) }
@@ -502,11 +508,13 @@ public struct AntigravityQuotaClient: Sendable {
     }.flatMap(\.buckets)
     func select(id: String, window: String) -> GeminiQuotaWindow? {
       let exact = buckets.filter { $0.bucketId.value == id }
-      let candidates = exact.isEmpty ? sharedBuckets.filter { bucket in
-        let id = bucket.bucketId.value
-        return id != "gemini-weekly" && id != "gemini-5h"
-          && bucket.window.value?.lowercased() == window
-      } : exact
+      let candidates =
+        exact.isEmpty
+        ? sharedBuckets.filter { bucket in
+          let id = bucket.bucketId.value
+          return id != "gemini-weekly" && id != "gemini-5h"
+            && bucket.window.value?.lowercased() == window
+        } : exact
 
       let readings = candidates.map { reading($0, window: window, allowOmission: !exact.isEmpty) }
       guard let first = readings.first ?? nil, readings.allSatisfy({ $0 == first }) else {

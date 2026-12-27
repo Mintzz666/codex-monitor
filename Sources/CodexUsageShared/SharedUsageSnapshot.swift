@@ -51,6 +51,7 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
   public let accountFingerprint: String?
   public let rateLimitsJSON: String?
   public let quotaSourceVersion: Int?
+  public let isCached: Bool?
 
   public init(
     usedPercent: Double,
@@ -66,7 +67,8 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
     lifetimeTokens: Int64? = nil,
     accountFingerprint: String? = nil,
     rateLimitsJSON: String? = nil,
-    quotaSourceVersion: Int? = nil
+    quotaSourceVersion: Int? = nil,
+    isCached: Bool? = nil
   ) {
     self.usedPercent = min(100, max(0, usedPercent))
     self.resetsAt = resetsAt
@@ -82,6 +84,7 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
     self.accountFingerprint = accountFingerprint
     self.rateLimitsJSON = rateLimitsJSON
     self.quotaSourceVersion = quotaSourceVersion
+    self.isCached = isCached
   }
 
   public var remainingPercent: Double {
@@ -90,21 +93,23 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
 
   public func isStale(
     relativeTo date: Date = Date(),
-    maxAge: TimeInterval = 15 * 60
+    maxAge: TimeInterval = QuotaState.lifetime
   ) -> Bool {
-    if Self.isStale(updatedAt: updatedAt, relativeTo: date, maxAge: maxAge) { return true }
+    if isCached == true || Self.isStale(updatedAt: updatedAt, relativeTo: date, maxAge: maxAge) {
+      return true
+    }
     let resets = [resetsAt] + (additionalWindows ?? []).map(\.resetsAt)
-    return resets.compactMap { $0 }.contains { $0 > updatedAt && $0 <= date }
+    return resets.compactMap { $0 }.contains { $0 <= date }
   }
 
   public static func isStale(
-    updatedAt: Date, relativeTo date: Date = Date(), maxAge: TimeInterval = 15 * 60
+    updatedAt: Date, relativeTo date: Date = Date(), maxAge: TimeInterval = QuotaState.lifetime
   ) -> Bool {
     let age = date.timeIntervalSince(updatedAt)
-    return age < -5 || age > maxAge
+    return age < -5 || age >= maxAge
   }
 
-  public func withoutQuotaMetadata() -> SharedUsageSnapshot {
+  public func withoutQuotaMetadata(cached: Bool? = nil) -> SharedUsageSnapshot {
     SharedUsageSnapshot(
       usedPercent: usedPercent,
       resetsAt: resetsAt,
@@ -116,7 +121,8 @@ public struct SharedUsageSnapshot: Codable, Equatable, Sendable {
       subscriptionID: subscriptionID,
       additionalWindows: additionalWindows,
       dailyTokenUsage: dailyTokenUsage,
-      lifetimeTokens: lifetimeTokens
+      lifetimeTokens: lifetimeTokens,
+      isCached: cached ?? isCached
     )
   }
 }

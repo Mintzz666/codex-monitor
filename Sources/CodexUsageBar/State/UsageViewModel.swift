@@ -2,7 +2,6 @@ import AppKit
 import CodexUsageCore
 import CodexUsageShared
 import Combine
-import Foundation
 import ServiceManagement
 import WidgetKit
 
@@ -12,325 +11,687 @@ final class UsageViewModel: ObservableObject {
   @Published private(set) var isRefreshing = false
   @Published private(set) var errorMessage: String?
   @Published private(set) var lastUpdated: Date?
+  @Published private(set) var showingDiskCache = false
   @Published private(set) var launchAtLoginEnabled = false
   @Published private(set) var launchAtLoginRequiresApproval = false
   @Published private(set) var launchAtLoginErrorDetails: String?
-  @Published private(set) var selectedSubscription: UsageSubscription
   @Published private(set) var displayLanguage: AppLanguage
   @Published private(set) var isLanguageSwitching = false
   @Published private(set) var resetRadar: ResetRadarSnapshot?
   @Published private(set) var resetRadarError: String?
   @Published private(set) var geminiQuota: GeminiQuotaSnapshot?
+  @Published private(set) var geminiSource: GeminiSource?
   @Published private(set) var geminiQuotaIsStale = false
-
-  private let client: CodexAppServerClient
+  @Published private(set) var geminiAttempted = false
+  @Published private(set) var isGeminiRefreshing = false
+  @Published private(set) var isRadarRefreshing = false
+  @Published private(set) var isCopying = false
+  @Published private(set) var ledger = MonitorLedger()
+  @Published private(set) var alertHistory: [AlertMessage] = []
+  @Published private(set) var alertSettings: BudgetAlertSettings
+  @Published private(set) var notificationsEnabled: Bool
+  @Published private(set) var permissionPending = false
+  @Published private(set) var notificationIssue = false
+  @Published private(set) var storageIssue = false
+  @Published private(set) var clock: MonitorClock
+  @Published private(set) var menuStyle: MenuStyle
+  @Published private(set) var radarEnabled: Bool
+  @Published var page: MonitorPage = .overview
+  @Published var selectedMeterID = ""
+  @Published var notice: String?
+  @Published var previewNow: Date?
+  @Published private(set) var previewScenario = ""
+  private let sources: QuotaSources
+  private let simulatedSources: Bool
   private let resetRadarClient = ResetRadarClient()
-  private let antigravityQuotaClient = AntigravityQuotaClient()
   private let sharedUsageStore: SharedUsageStore
   private let sharedWidgetPreferencesStore: SharedWidgetPreferencesStore
   private let localUsageServer: LocalUsageSnapshotServer
   private let languageDefaults: UserDefaults
+  private let alerts = MonitorAlerts()
   private var languageTransition: LanguageTransitionState
   private var activated = false
+  private var isStopping = false
+  private var codexTask: Task<Void, Never>?
+  private var geminiTask: Task<Void, Never>?
   private var nextRefresh: Task<Void, Never>?
+  private var nextGemini: Task<Void, Never>?
+  private var nextRadar: Task<Void, Never>?
+  private var nextBoundary: Task<Void, Never>?
+  private var widgetReload: Task<Void, Never>?
+  private var lastWidgetReload: Date?
   private var recoveryRequested = false
-  private var isResetRadarRefreshing = false
-  private var lastResetRadarAttempt: Date?
-  private var lastGeminiQuotaAttempt: Date?
-  private var geminiTargetPID: pid_t?
-  private var isGeminiQuotaRefreshing = false
+  private var geminiRecoveryRequested = false
   private var consecutiveRefreshFailures = 0
+  private var geminiFailures = 0
   private var observedAccountFingerprint: String?
+  private var radarGeneration = 0
+  private var lastRadarAttempt: Date?
   private static let resetRadarStorageKey = "codex-reset-radar-v1"
-  private static let antigravityAppID = "com.google.antigravity"
-  private static let geminiAppID = "com.google.GeminiMacOS"
+  private static let launchAtLoginConfiguredKey = "launch-at-login-configured-v1"
+  private let ledgerURL: URL?
+  private let isFixture: Bool
 
   init(
     client: CodexAppServerClient = CodexAppServerClient(),
     sharedUsageStore: SharedUsageStore = SharedUsageStore(),
-    sharedWidgetPreferencesStore: SharedWidgetPreferencesStore =
-      SharedWidgetPreferencesStore(),
+    sharedWidgetPreferencesStore: SharedWidgetPreferencesStore = SharedWidgetPreferencesStore(),
     localUsageServer: LocalUsageSnapshotServer = LocalUsageSnapshotServer(),
     displayLanguage: AppLanguage? = nil,
-    languageDefaults: UserDefaults = .standard
+    languageDefaults: UserDefaults = .standard,
+    ledgerURL: URL? = nil, fixture: Bool = false, sources: QuotaSources? = nil
   ) {
-    self.client = client
+    self.sources = sources ?? .live(client: client)
+    self.simulatedSources = sources != nil && fixture
     self.sharedUsageStore = sharedUsageStore
     self.sharedWidgetPreferencesStore = sharedWidgetPreferencesStore
     self.localUsageServer = localUsageServer
     self.languageDefaults = languageDefaults
-    let initialLanguage =
+    self.isFixture = fixture
+    self.ledgerURL =
+      ledgerURL
+      ?? FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+      ).first?.appendingPathComponent("Codex Monitor/usage-ledger-v1.json")
+    let initial =
       displayLanguage
-      ?? AppLanguage.resolve(
-        languageDefaults.string(forKey: AppLanguage.storageKey)
-      )
-    self.displayLanguage = initialLanguage
-    languageTransition = LanguageTransitionState(current: initialLanguage)
-    selectedSubscription = UsageSubscription.resolve(
-      sharedWidgetPreferencesStore.load()?.subscriptionID
-    )
+      ?? AppLanguage.resolve(languageDefaults.string(forKey: AppLanguage.storageKey))
+    self.displayLanguage = initial
+    languageTransition = LanguageTransitionState(current: initial)
+    clock =
+      MonitorClock(rawValue: languageDefaults.string(forKey: "monitor-clock") ?? "") ?? .singapore
+    menuStyle = MenuStyle(rawValue: languageDefaults.string(forKey: "status-style") ?? "") ?? .dual
+    radarEnabled = languageDefaults.object(forKey: "radar-enabled") as? Bool ?? true
+    notificationsEnabled = languageDefaults.bool(forKey: "notifications-enabled")
+    alertSettings =
+      languageDefaults.data(forKey: "budget-alerts")
+      .flatMap { try? JSONDecoder().decode(BudgetAlertSettings.self, from: $0) } ?? .init()
+    if !(1...50).contains(alertSettings.lowQuotaThreshold) { alertSettings.lowQuotaThreshold = 10 }
   }
 
   deinit {
     nextRefresh?.cancel()
+    nextGemini?.cancel()
+    nextRadar?.cancel()
+    nextBoundary?.cancel()
+    widgetReload?.cancel()
     localUsageServer.stop()
   }
 
-  var menuBarText: String {
-    if let snapshot {
-      return "\(Int(snapshot.remainingPercent.rounded()))%"
+  func shutdown() {
+    isStopping = true
+    for task in [
+      nextRefresh, nextGemini, nextRadar, nextBoundary, widgetReload, codexTask, geminiTask,
+    ] {
+      task?.cancel()
     }
-    return isRefreshing ? "…" : "--%"
+    localUsageServer.stop()
+    if activated { persistLedger() }
   }
 
-  /// The language that will be applied after the in-flight refresh finishes.
-  /// The current display language remains unchanged until then.
-  var pendingDisplayLanguage: AppLanguage? {
-    languageTransition.pending
+  var now: Date { previewNow ?? Date() }
+  var isPreview: Bool { isFixture || previewNow != nil }
+  var pendingDisplayLanguage: AppLanguage? { languageTransition.pending }
+  var isShowingCachedQuota: Bool { showingDiskCache || errorMessage != nil }
+  var cards: ResetCards? {
+    ResetCards.parse(snapshot, updated: lastUpdated, cached: isShowingCachedQuota, now: now)
   }
 
-  func selectSubscription(_ subscription: UsageSubscription) {
-    guard subscription != selectedSubscription else {
-      return
+  var codexMeters: [QuotaMeter] {
+    guard let snapshot else { return [] }
+    let cached = isShowingCachedQuota
+    var result = [
+      QuotaMeter(
+        .codex, minutes: snapshot.windowDurationMinutes,
+        remaining: snapshot.remainingPercent, observedAt: lastUpdated,
+        resetsAt: snapshot.resetsAt, cached: cached)
+    ]
+    for w in snapshot.additionalWindows {
+      let meter = QuotaMeter(
+        .codex, minutes: w.windowDurationMinutes,
+        remaining: w.remainingPercent, observedAt: lastUpdated,
+        resetsAt: w.resetsAt, cached: cached)
+      if !result.contains(where: { $0.id == meter.id }) { result.append(meter) }
     }
-    selectedSubscription = subscription
-    snapshot = nil
-    lastUpdated = nil
-    errorMessage = nil
-    restoreCachedSnapshot()
-    persistWidgetPreferences()
+    return result
+  }
+
+  var geminiMeters: [QuotaMeter] { QuotaMeter.gemini(geminiQuota, cached: geminiQuotaIsStale) }
+  var allMeters: [QuotaMeter] { codexMeters + geminiMeters }
+  var selectedMeter: QuotaMeter? {
+    if !selectedMeterID.isEmpty { return allMeters.first { $0.id == selectedMeterID } }
+    return allMeters.first { $0.current(at: now) != nil } ?? allMeters.first
+  }
+
+  private static func after(
+    _ seconds: TimeInterval, _ work: @escaping @MainActor () async -> Void
+  ) -> Task<Void, Never> {
     Task {
-      await refresh()
-    }
-  }
-
-  func planDisplayName(for language: AppLanguage) -> String {
-    guard let plan = snapshot?.planType, !plan.isEmpty else {
-      return language.text(.unknown)
-    }
-    if plan.lowercased() == "prolite" {
-      return "Pro"
-    }
-    return plan.prefix(1).uppercased() + plan.dropFirst()
-  }
-
-  func resetDisplayText(for language: AppLanguage) -> String {
-    language.resetDisplayText(snapshot?.resetsAt)
-  }
-
-  func lastUpdatedDisplayText(for language: AppLanguage) -> String {
-    let updated = language.lastUpdatedDisplayText(lastUpdated)
-    guard isShowingCachedQuota else { return updated }
-    return language == .simplifiedChinese ? "缓存 · \(updated)" : "Cached · \(updated)"
-  }
-
-  var isShowingCachedQuota: Bool {
-    guard let lastUpdated else { return false }
-    return errorMessage != nil
-      || !UsageRefreshPolicy.isFresh(updatedAt: lastUpdated, resets: resetDates, maxAge: 150)
-  }
-
-  func errorDisplayText(for language: AppLanguage) -> String? {
-    errorMessage.map(language.localizedErrorMessage)
-  }
-
-  func launchAtLoginErrorText(for language: AppLanguage) -> String? {
-    guard let launchAtLoginErrorDetails else {
-      return nil
-    }
-    return
-      "\(language.text(.launchAtLoginUpdateFailed)): "
-      + launchAtLoginErrorDetails
-  }
-
-  func setDisplayLanguage(_ language: AppLanguage) {
-    let result = languageTransition.request(
-      language,
-      whileRefreshing: isRefreshing
-    )
-
-    switch result {
-    case .unchanged, .ignored:
-      isLanguageSwitching = languageTransition.isWaitingForRefresh
-    case .queued:
-      isLanguageSwitching = true
-    case .applied(let language):
-      commitDisplayLanguage(language)
-      isLanguageSwitching = false
+      do { try await Task.sleep(nanoseconds: UInt64(max(0.05, min(seconds, 86_400)) * 1e9)) } catch
+      { return }
+      guard !Task.isCancelled else { return }
+      await work()
     }
   }
 
   func activate() async {
-    guard !activated else {
-      return
-    }
+    guard !activated, !isPreview, !isStopping else { return }
     activated = true
-    observedAccountFingerprint = CredentialIdentity.currentFingerprint()
+    observedAccountFingerprint = sources.fingerprint()
+    ledger.bind(.codex, to: observedAccountFingerprint)
+    if let ledgerURL, let fingerprint = observedAccountFingerprint {
+      do { try ledger.restore(from: ledgerURL, fingerprint: fingerprint) } catch {
+        storageIssue = true
+      }
+    }
     restoreCachedSnapshot()
     if let data = languageDefaults.data(forKey: Self.resetRadarStorageKey) {
       resetRadar = try? JSONDecoder().decode(ResetRadarSnapshot.self, from: data)
     }
-    localUsageServer.updateLanguage(displayLanguage.rawValue)
-    if let snapshot, let lastUpdated {
-      publishWidgetSnapshot(snapshot, updatedAt: lastUpdated)
-    }
+    publishPreferences()
+    if let snapshot, let lastUpdated { publish(snapshot, at: lastUpdated, cached: true) }
     localUsageServer.start()
     ensureLaunchAtLoginEnabled()
+    if notificationsEnabled {
+      Task { [weak self] in
+        guard let self else { return }
+        let available = await self.alerts.enable(ask: false)
+        self.notificationIssue = !available
+      }
+    }
+    Task { [weak self] in await self?.refreshResetRadarIfStale() }
     await refresh()
   }
 
+  /// Wake/network/user refreshes join active work. Each service owns its timer,
+  /// so a blocked CLI can never delay the other provider's next observation.
   func refreshIfStale(maxAge: TimeInterval = 60) async {
-    let accountChanged = invalidateForAccountChangeIfNeeded()
-    if !accountChanged, maxAge > 0, let lastUpdated,
-      UsageRefreshPolicy.isFresh(updatedAt: lastUpdated, resets: resetDates, maxAge: maxAge)
-    {
-      scheduleSupplementaryRefreshes()
-      return
-    }
-    if isRefreshing, maxAge <= 0 || accountChanged {
-      recoveryRequested = true
-      return
-    }
-    await refresh()
+    guard activated || simulatedSources, !isStopping else { return }
+    let changed = invalidateForAccountChangeIfNeeded()
+    let current = now
+    objectWillChange.send()
+    let force = maxAge <= 0
+    let readCodex =
+      force || changed || isShowingCachedQuota || codexMeters.isEmpty
+      || codexMeters.contains { $0.current(at: current) == nil }
+      || (lastUpdated.map { current.timeIntervalSince($0) >= maxAge } ?? true)
+    let readGemini =
+      force || geminiQuotaIsStale || geminiQuota == nil
+      || geminiMeters.contains { $0.remaining != nil && $0.current(at: current) == nil }
+      || (geminiQuota.map {
+        current.timeIntervalSince($0.fetchedAt) >= (geminiSource?.usesCLI == true ? 115 : maxAge)
+      } ?? true)
+    if (changed || force) && codexTask != nil { recoveryRequested = true }
+    if force && geminiTask != nil { geminiRecoveryRequested = true }
+    if readCodex { Task { [weak self] in await self?.refreshCodex() } }
+    if readGemini { Task { [weak self] in await self?.refreshGemini() } }
+    if force { Task { [weak self] in await self?.refreshResetRadarIfStale() } }
+    scheduleBoundary()
   }
 
   func refresh(forceRadar: Bool = false) async {
-    _ = invalidateForAccountChangeIfNeeded()
-    scheduleSupplementaryRefreshes(force: forceRadar)
-    guard !isRefreshing else {
+    guard !isStopping, !isPreview || simulatedSources else { return }
+    if forceRadar { Task { [weak self] in await self?.refreshResetRadarIfStale(force: true) } }
+    async let gemini: Void = refreshGemini()
+    await refreshCodex()
+    await gemini
+  }
+
+  func refreshCodex() async {
+    guard !isStopping, !isPreview || simulatedSources else { return }
+    if let codexTask {
+      await codexTask.value
       return
     }
-
     nextRefresh?.cancel()
-    nextRefresh = nil
     isRefreshing = true
-    defer {
-      isRefreshing = false
-      applyPendingDisplayLanguageIfNeeded()
-      if activated { scheduleNextRefresh() }
-      recoveryRequested = false
+    let task = Task { [weak self] in
+      guard let self else { return }
+      await self.readCodex()
+      self.codexTask = nil
+      self.isRefreshing = false
+      self.applyPendingDisplayLanguageIfNeeded()
+      self.scheduleCodex()
     }
+    codexTask = task
+    await task.value
+  }
 
+  private func readCodex() async {
+    _ = invalidateForAccountChangeIfNeeded()
     do {
-      let startingFingerprint = observedAccountFingerprint
-      let fetchedSnapshot = try await client.fetchUsage()
-      let fetchedFingerprint = CredentialIdentity.currentFingerprint()
-      if (fetchedSnapshot.accountFingerprint ?? startingFingerprint) != fetchedFingerprint {
+      let starting = observedAccountFingerprint
+      let reading = try await sources.readCodex()
+      guard !isStopping, !Task.isCancelled else { return }
+      let current = sources.fingerprint()
+      guard (reading.accountFingerprint ?? starting) == current else {
         throw CredentialIdentityError.accountChanged
       }
-      observedAccountFingerprint = fetchedFingerprint
-      let updatedAt = Date()
-      snapshot = fetchedSnapshot
-      lastUpdated = updatedAt
-      errorMessage = nil
-      consecutiveRefreshFailures = 0
-      if let pendingLanguage = takePendingDisplayLanguage() {
-        updateDisplayLanguageState(pendingLanguage)
+      if observedAccountFingerprint != current { _ = invalidateForAccountChangeIfNeeded() }
+      guard observedAccountFingerprint == current else {
+        throw CredentialIdentityError.accountChanged
       }
-      publishWidgetSnapshot(fetchedSnapshot, updatedAt: updatedAt)
+      receiveCodex(reading, at: reading.observedAt ?? Date())
     } catch {
-      consecutiveRefreshFailures = min(consecutiveRefreshFailures + 1, 3)
-      if invalidateForAccountChangeIfNeeded() {
-        recoveryRequested = true
-      } else {
-        errorMessage =
-          (error as? LocalizedError)?.errorDescription
-          ?? error.localizedDescription
-      }
+      guard !isStopping, !Task.isCancelled else { return }
+      if invalidateForAccountChangeIfNeeded() { recoveryRequested = true }
+      failCodex(error)
     }
   }
 
-  private func scheduleSupplementaryRefreshes(force: Bool = false) {
-    Task { [weak self] in
-      await self?.refreshGeminiQuotaIfStale(force: force)
+  func receiveCodex(_ reading: UsageSnapshot, at time: Date) {
+    snapshot = reading
+    lastUpdated = time
+    errorMessage = nil
+    showingDiskCache = false
+    consecutiveRefreshFailures = 0
+    if let fingerprint = reading.accountFingerprint, ledger.identity(.codex) != fingerprint {
+      alertHistory.removeAll { $0.id.hasPrefix("quota-Codex-") }
+      ledger.bind(.codex, to: fingerprint)
     }
-    Task { [weak self] in
-      await self?.refreshResetRadarIfStale(force: force)
+    let verified = reading.accountFingerprint != nil && reading.rateLimitsJSON != nil
+    ingest(.codex, meters: verified ? codexMeters : [], cardExpiry: cards?.expiry)
+    if !isPreview { publish(reading, at: time, cached: false) }
+  }
+
+  func failCodex(_ error: Error) {
+    consecutiveRefreshFailures = min(3, consecutiveRefreshFailures + 1)
+    errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    ingest(.codex, meters: [])
+    if !isPreview, let snapshot, let lastUpdated {
+      publish(snapshot, at: lastUpdated, cached: true)
     }
   }
 
-  private func refreshGeminiQuotaIfStale(force: Bool = false) async {
-    let applications = [Self.antigravityAppID, Self.geminiAppID].compactMap { identifier in
-      NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
-        .first { !$0.isTerminated }
-    }
-    let application = applications.first
-    if geminiTargetPID != application?.processIdentifier {
-      geminiTargetPID = application?.processIdentifier
-      lastGeminiQuotaAttempt = nil
-      geminiQuota = nil
-      geminiQuotaIsStale = false
-      localUsageServer.updateGeminiQuota(nil)
-    }
-    guard !isGeminiQuotaRefreshing else {
+  private func scheduleCodex() {
+    guard activated, !isStopping else { return }
+    let times = codexMeters.compactMap(\.resetsAt) + [cards?.expiry].compactMap { $0 }
+    let delay =
+      recoveryRequested && consecutiveRefreshFailures > 0
+      ? 1
+      : ProviderPolicy.delay(failures: consecutiveRefreshFailures, resets: times, normal: 60)
+    recoveryRequested = false
+    nextRefresh = Self.after(delay) { [weak self] in await self?.refreshCodex() }
+    scheduleBoundary()
+  }
+
+  func refreshGemini() async {
+    guard !isStopping, !isPreview || simulatedSources else { return }
+    if let geminiTask {
+      await geminiTask.value
       return
     }
-    let now = Date()
-    let interval: TimeInterval = application?.bundleIdentifier == Self.antigravityAppID ? 45 : 115
-    if !force, let lastGeminiQuotaAttempt,
-      (0..<interval).contains(now.timeIntervalSince(lastGeminiQuotaAttempt))
-    {
-      return
+    nextGemini?.cancel()
+    isGeminiRefreshing = true
+    let task = Task { [weak self] in
+      guard let self else { return }
+      let result = await self.sources.readGemini()
+      self.geminiTask = nil
+      self.isGeminiRefreshing = false
+      guard !self.isStopping, !Task.isCancelled else { return }
+      self.receiveGemini(result)
+      self.scheduleGemini()
     }
-    isGeminiQuotaRefreshing = true
-    lastGeminiQuotaAttempt = now
-    defer { isGeminiQuotaRefreshing = false }
-    var result: GeminiQuotaSnapshot?
-    for candidate in applications {
-      if let bundle = candidate.bundleURL,
-        let quota = try? await antigravityQuotaClient.fetch(antigravityBundle: bundle),
-        !candidate.isTerminated
-      {
-        result = quota
-        break
-      }
-    }
-    if result == nil,
-      let executable = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.geminiAppID)?
-        .appendingPathComponent("Contents/Helpers/agy"),
-      FileManager.default.isExecutableFile(atPath: executable.path)
-    {
-      result = try? await antigravityQuotaClient.fetchFromCLI(executable: executable)
-    }
-    guard application?.isTerminated != true, geminiTargetPID == application?.processIdentifier
-    else {
-      return
-    }
+    geminiTask = task
+    await task.value
+  }
+
+  func receiveGemini(_ result: GeminiObservation?) {
+    geminiAttempted = true
     if let result {
-      geminiQuota = result
+      if result.source.generation != ledger.identity(.gemini) {
+        alertHistory.removeAll { $0.id.hasPrefix("quota-Gemini-") }
+      }
+      if ledger.bind(.gemini, to: result.source.generation) {
+        notice = displayLanguage.choose(
+          "Gemini 来源已变化，原计划已结束", "Gemini source changed. Monitoring stopped.")
+      }
+      geminiSource = result.source
+      geminiQuota = result.quota
       geminiQuotaIsStale = false
-      localUsageServer.updateGeminiQuota(result)
+      geminiFailures = 0
     } else {
-      geminiQuotaIsStale = geminiQuota != nil
-      localUsageServer.updateGeminiQuota(nil)
+      geminiFailures = min(3, geminiFailures + 1)
+      geminiQuotaIsStale = true
     }
+    ingest(.gemini, meters: geminiMeters)
+    guard !isPreview else { return }
+    localUsageServer.updateGeminiQuota(result?.quota)
+    requestWidgetRefresh()
+  }
+
+  private func scheduleGemini() {
+    guard activated, !isStopping else { return }
+    let interval: TimeInterval = geminiSource?.usesCLI == true ? 105 : 60
+    let delay =
+      geminiRecoveryRequested && geminiFailures > 0
+      ? 1
+      : ProviderPolicy.delay(
+        failures: geminiFailures,
+        resets: geminiMeters.compactMap(\.resetsAt), normal: interval)
+    geminiRecoveryRequested = false
+    nextGemini = Self.after(delay) { [weak self] in await self?.refreshGemini() }
+    scheduleBoundary()
+  }
+
+  // Timer for data that ages without a model change (sleep, missing reply).
+  // Re-evaluate the status item at the boundary rather than ticking every second.
+  private func scheduleBoundary() {
+    nextBoundary?.cancel()
+    guard activated, !isStopping else { return }
+    let time = Date()
+    var deadlines = allMeters.flatMap { $0.deadlines(after: time) }
+    let target = ledger.planReport(at: time)?.plan?.targetAt
+    let radarExpiry = radarEnabled ? resetRadar?.forecast.updatedAt.addingTimeInterval(1800.1) : nil
+    deadlines += [target, cards?.expiry, radarExpiry].compactMap { $0 }.filter { $0 > time }
+    guard let nearest = deadlines.min() else { return }
+    nextBoundary = Self.after(nearest.timeIntervalSince(time) + 0.04) { [weak self] in
+      guard let self else { return }
+      self.objectWillChange.send()
+      self.scheduleBoundary()
+    }
+  }
+
+  func setRadar(_ enabled: Bool) {
+    radarGeneration &+= 1
+    radarEnabled = enabled
+    remember(enabled, for: "radar-enabled")
+    nextRadar?.cancel()
+    if enabled { Task { [weak self] in await self?.refreshResetRadarIfStale(force: true) } }
   }
 
   func refreshResetRadarIfStale(force: Bool = false) async {
-    guard !isResetRadarRefreshing else { return }
-    if !force, let lastResetRadarAttempt,
-      (0..<300).contains(Date().timeIntervalSince(lastResetRadarAttempt))
+    guard radarEnabled, !isRadarRefreshing, !isStopping, !isPreview else { return }
+    if !force, let lastRadarAttempt, (0..<300).contains(Date().timeIntervalSince(lastRadarAttempt))
     {
       return
     }
-    isResetRadarRefreshing = true
-    lastResetRadarAttempt = Date()
-    defer { isResetRadarRefreshing = false }
+    let generation = radarGeneration
+    isRadarRefreshing = true
+    lastRadarAttempt = Date()
+    nextRadar?.cancel()
+    defer {
+      isRadarRefreshing = false
+      if activated, radarEnabled, !isStopping {
+        nextRadar = Self.after(generation == radarGeneration ? 300 : 1) { [weak self] in
+          await self?.refreshResetRadarIfStale(force: true)
+        }
+      }
+    }
     do {
       let radar = try await resetRadarClient.fetch()
+      guard generation == radarGeneration, radarEnabled, !isStopping else { return }
       resetRadar = radar
       resetRadarError = nil
+      scheduleBoundary()
       if let data = try? JSONEncoder().encode(radar) {
-        languageDefaults.set(data, forKey: Self.resetRadarStorageKey)
+        remember(data, for: Self.resetRadarStorageKey)
       }
     } catch {
-      // Keep historical evidence. The UI hides forecast percentages when the
-      // source cannot be checked, independently of the account's usage refresh.
-      resetRadarError = error.localizedDescription
+      if generation == radarGeneration { resetRadarError = "unavailable" }
     }
   }
 
+  private func ingest(_ service: QuotaProvider, meters: [QuotaMeter], cardExpiry: Date? = nil) {
+    var settings = alertSettings
+    if !notificationsEnabled { settings.enabled = [] }
+    let update = ledger.ingest(
+      service, values: meters, at: now,
+      settings: settings, cardExpiry: cardExpiry)
+    if service == .codex, update.changed { persistLedger() }
+    guard notificationsEnabled, !update.events.isEmpty else { return }
+    let batch = AlertMessage.make(events: update.events, language: displayLanguage, clock: clock)
+    alertHistory = Array((batch + alertHistory).prefix(12))
+    if !isPreview, !notificationIssue, !batch.isEmpty {
+      alerts.post(batch) { [weak self] in self?.notificationIssue = true }
+    }
+  }
+
+  private func persistLedger() {
+    guard !isPreview, let ledgerURL else { return }
+    do {
+      try ledger.save(to: ledgerURL)
+      storageIssue = false
+    } catch { storageIssue = true }
+  }
+
+  func startPlan(meter: QuotaMeter, target: Date, reserve: Double, mode: BudgetPlanMode) {
+    guard allMeters.contains(meter),
+      ledger.start(
+        for: meter, at: now, target: target,
+        reserve: reserve, mode: mode)
+    else {
+      notice = displayLanguage.choose("读数或截止时间已变化，请重新核对", "Recheck the reading and deadline.")
+      return
+    }
+    notice = nil
+    if meter.provider == .codex { persistLedger() }
+    scheduleBoundary()
+  }
+
+  func stopPlan() {
+    let save = ledger.plan?.key.service == QuotaProvider.codex.rawValue
+    ledger.stop()
+    if save { persistLedger() }
+    notice = nil
+    scheduleBoundary()
+  }
+
+  func resetGeminiSession() {
+    guard !isGeminiRefreshing else { return }
+    let ended = ledger.bind(.gemini, to: nil)
+    alertHistory.removeAll { $0.id.hasPrefix("quota-Gemini-") }
+    geminiQuota = nil
+    geminiSource = nil
+    geminiQuotaIsStale = false
+    geminiAttempted = false
+    if ended { notice = displayLanguage.choose("Gemini 原计划已结束", "Gemini plan ended") }
+    guard !isPreview else { return }
+    localUsageServer.updateGeminiQuota(nil)
+    requestWidgetRefresh(immediate: true)
+    Task { [weak self] in await self?.refreshGemini() }
+  }
+
+  func setNotifications(_ enabled: Bool) {
+    guard !permissionPending else { return }
+    if !enabled || isPreview {
+      notificationsEnabled = enabled
+      notificationIssue = false
+      remember(enabled, for: "notifications-enabled")
+      return
+    }
+    permissionPending = true
+    Task {
+      let allowed = await alerts.enable(ask: true)
+      notificationIssue = !allowed
+      notificationsEnabled = allowed
+      remember(allowed, for: "notifications-enabled")
+      permissionPending = false
+    }
+  }
+
+  func setAlertSettings(_ settings: BudgetAlertSettings) {
+    alertSettings = settings
+    if let data = try? JSONEncoder().encode(settings) { remember(data, for: "budget-alerts") }
+  }
+
+  func setClock(_ value: MonitorClock) {
+    clock = value
+    remember(value.rawValue, for: "monitor-clock")
+    publishPreferences()
+    if let snapshot, let lastUpdated, !isPreview {
+      publish(snapshot, at: lastUpdated, cached: isShowingCachedQuota)
+    }
+    requestWidgetRefresh(immediate: true)
+  }
+
+  func setMenuStyle(_ value: MenuStyle) {
+    menuStyle = value
+    remember(value.rawValue, for: "status-style")
+  }
+
+  private func remember(_ value: Any, for key: String) {
+    if !isPreview { languageDefaults.set(value, forKey: key) }
+  }
+
+  func setDisplayLanguage(_ language: AppLanguage) {
+    let result = languageTransition.request(language, whileRefreshing: isRefreshing)
+    switch result {
+    case .unchanged, .ignored, .queued:
+      isLanguageSwitching = languageTransition.isWaitingForRefresh
+    case .applied(let language):
+      commitDisplayLanguage(language)
+    }
+  }
+
+  private func applyPendingDisplayLanguageIfNeeded() {
+    let result = languageTransition.finishRefreshing()
+    isLanguageSwitching = languageTransition.isWaitingForRefresh
+    if case .applied(let language) = result { commitDisplayLanguage(language) }
+  }
+
+  private func commitDisplayLanguage(_ language: AppLanguage) {
+    displayLanguage = language
+    isLanguageSwitching = false
+    remember(language.rawValue, for: AppLanguage.storageKey)
+    publishPreferences()
+    if let snapshot, let lastUpdated, !isPreview {
+      publish(snapshot, at: lastUpdated, cached: isShowingCachedQuota)
+    }
+    requestWidgetRefresh(immediate: true)
+  }
+
+  private func publishPreferences() {
+    guard !isPreview else { return }
+    localUsageServer.updateLanguage(displayLanguage.rawValue, usesLocalTime: clock == .local)
+    let value = SharedWidgetPreferences(
+      languageCode: displayLanguage.rawValue, subscriptionID: "codex", clock: clock)
+    if sharedWidgetPreferencesStore.load() != value {
+      try? sharedWidgetPreferencesStore.save(value)
+    }
+  }
+
+  private func restoreCachedSnapshot() {
+    guard let cached = sharedUsageStore.load() else { return }
+    guard let observedAccountFingerprint, cached.accountFingerprint == observedAccountFingerprint,
+      cached.subscriptionID == nil || cached.subscriptionID == "codex",
+      (0...100).contains(cached.usedPercent), cached.windowDurationMinutes ?? 1 > 0
+    else {
+      clearSharedQuotaCaches()
+      return
+    }
+    snapshot = UsageSnapshot(
+      usedPercent: cached.usedPercent,
+      windowDurationMinutes: cached.windowDurationMinutes ?? 10_080,
+      resetsAt: cached.resetsAt, planType: cached.planType, limitName: "codex",
+      reachedLimitType: nil,
+      additionalWindows: (cached.additionalWindows ?? []).map {
+        UsageWindow(
+          id: $0.id, label: "codex", usedPercent: $0.usedPercent,
+          windowDurationMinutes: $0.windowDurationMinutes, resetsAt: $0.resetsAt)
+      },
+      tokenUsage: TokenUsage(
+        lifetimeTokens: cached.lifetimeTokens, peakDailyTokens: nil, currentStreakDays: nil,
+        dailyBuckets: cached.dailyTokenUsage?.map {
+          DailyTokenUsage(startDate: $0.startDate, tokens: $0.tokens)
+        }
+      ),
+      accountFingerprint: observedAccountFingerprint, rateLimitsJSON: nil,
+      observedAt: cached.updatedAt)
+    lastUpdated = cached.updatedAt
+    showingDiskCache = true
+  }
+
+  @discardableResult
+  private func invalidateForAccountChangeIfNeeded() -> Bool {
+    let current = sources.fingerprint()
+    guard current != observedAccountFingerprint else { return false }
+    observedAccountFingerprint = current
+    snapshot = nil
+    lastUpdated = nil
+    errorMessage = nil
+    showingDiskCache = false
+    consecutiveRefreshFailures = 0
+    alertHistory.removeAll { $0.id.hasPrefix("quota-Codex-") }
+    if ledger.bind(.codex, to: current) {
+      notice = displayLanguage.choose("Codex 账号已变更，原计划已结束", "Account changed. Monitoring stopped.")
+    }
+    persistLedger()
+    clearSharedQuotaCaches()
+    return true
+  }
+
+  private func clearSharedQuotaCaches() {
+    guard !isPreview else { return }
+    try? sharedUsageStore.clear()
+    localUsageServer.invalidateSnapshot()
+    requestWidgetRefresh(immediate: true)
+  }
+
+  private func publish(_ snapshot: UsageSnapshot, at time: Date, cached: Bool) {
+    guard !isPreview else { return }
+    let type = snapshot.sharedPlanType
+    let trusted = !cached && snapshot.accountFingerprint != nil && snapshot.rateLimitsJSON != nil
+    let shared = SharedUsageSnapshot(
+      usedPercent: snapshot.usedPercent, resetsAt: snapshot.resetsAt, planType: type,
+      limitName: "codex", updatedAt: time, windowDurationMinutes: snapshot.windowDurationMinutes,
+      languageCode: displayLanguage.rawValue, subscriptionID: "codex",
+      additionalWindows: snapshot.additionalWindows.map {
+        SharedUsageWindow(
+          id: "codex-\($0.windowDurationMinutes)-\($0.resetsAt?.timeIntervalSince1970 ?? 0)",
+          label: "codex", usedPercent: $0.usedPercent,
+          windowDurationMinutes: $0.windowDurationMinutes, resetsAt: $0.resetsAt)
+      },
+      dailyTokenUsage: snapshot.tokenUsage?.reportedDailyBuckets.map {
+        DailyTokenSeries.sevenDaysEnding(on: time, buckets: $0, timeZone: clock.zone).map {
+          SharedDailyTokenUsage(startDate: $0.startDate, tokens: $0.tokens)
+        }
+      },
+      lifetimeTokens: snapshot.tokenUsage?.lifetimeTokens,
+      accountFingerprint: trusted ? snapshot.accountFingerprint : nil,
+      rateLimitsJSON: trusted ? snapshot.rateLimitsJSON : nil,
+      quotaSourceVersion: trusted ? 1 : nil, isCached: trusted ? nil : true
+    )
+    // Display-only responses cannot displace a verified cache on disk.
+    localUsageServer.update(shared)
+    if trusted { try? sharedUsageStore.save(shared) }
+    requestWidgetRefresh()
+  }
+
+  private func requestWidgetRefresh(immediate: Bool = false) {
+    guard activated, !isStopping, !isPreview else { return }
+    if immediate {
+      widgetReload?.cancel()
+      widgetReload = nil
+    }
+    guard widgetReload == nil else { return }
+    let elapsed = lastWidgetReload.map { Date().timeIntervalSince($0) } ?? 60
+    let delay = immediate || elapsed < 0 ? 0.05 : max(0.4, 45 - elapsed)
+    widgetReload = Self.after(delay) { [weak self] in
+      guard let self, !self.isStopping else { return }
+      self.widgetReload = nil
+      self.lastWidgetReload = Date()
+      WidgetCenter.shared.reloadTimelines(ofKind: SharedUsageConfiguration.widgetKind)
+    }
+  }
+
+  func copyHandoff() async {
+    guard !isCopying, !isPreview else { return }
+    isCopying = true
+    defer { isCopying = false }
+    await refresh()
+    guard !isStopping else { return }
+    _ = invalidateForAccountChangeIfNeeded()
+    let pasteboard = NSPasteboard.general
+    pasteboard.clearContents()
+    let ok = pasteboard.setString(handoffText(at: Date()), forType: .string)
+    notice =
+      ok
+      ? displayLanguage.choose("交接摘要已复制", "Handoff copied")
+      : displayLanguage.choose("无法写入剪贴板", "Clipboard unavailable")
+  }
   func setLaunchAtLogin(_ enabled: Bool) {
+    guard !isPreview else { return }
     launchAtLoginErrorDetails = nil
 
     do {
@@ -346,165 +707,6 @@ final class UsageViewModel: ObservableObject {
 
     refreshLaunchAtLoginStatus()
   }
-
-  private func restoreCachedSnapshot() {
-    guard let cached = sharedUsageStore.load(),
-      UsageSubscription.resolve(cached.subscriptionID) == selectedSubscription
-    else {
-      return
-    }
-    guard let currentFingerprint = CredentialIdentity.currentFingerprint(),
-      cached.accountFingerprint == currentFingerprint
-    else {
-      clearSharedQuotaCaches()
-      return
-    }
-
-    snapshot = UsageSnapshot(
-      usedPercent: cached.usedPercent,
-      windowDurationMinutes: cached.windowDurationMinutes
-        ?? (selectedSubscription.usesWeeklyWindow ? 7 * 24 * 60 : 0),
-      resetsAt: cached.resetsAt,
-      planType: cached.planType,
-      limitName: cached.limitName,
-      reachedLimitType: nil,
-      additionalWindows: (cached.additionalWindows ?? []).map {
-        UsageWindow(
-          id: $0.id,
-          label: $0.label,
-          usedPercent: $0.usedPercent,
-          windowDurationMinutes: $0.windowDurationMinutes,
-          resetsAt: $0.resetsAt
-        )
-      },
-      tokenUsage: TokenUsage(
-        lifetimeTokens: cached.lifetimeTokens,
-        peakDailyTokens: nil,
-        currentStreakDays: nil,
-        dailyBuckets: cached.dailyTokenUsage?.map {
-          DailyTokenUsage(startDate: $0.startDate, tokens: $0.tokens)
-        }
-      ),
-      accountFingerprint: cached.accountFingerprint,
-      // Older disk caches may contain fields now excluded from the bridge.
-      // A new, identity-checked response is required before sharing metadata.
-      rateLimitsJSON: nil
-    )
-    lastUpdated = cached.updatedAt
-  }
-
-  @discardableResult
-  private func invalidateForAccountChangeIfNeeded() -> Bool {
-    let currentFingerprint = CredentialIdentity.currentFingerprint()
-    guard currentFingerprint != observedAccountFingerprint else {
-      return false
-    }
-
-    observedAccountFingerprint = currentFingerprint
-    snapshot = nil
-    lastUpdated = nil
-    errorMessage = nil
-    clearSharedQuotaCaches()
-    return true
-  }
-
-  private func clearSharedQuotaCaches() {
-    do {
-      try sharedUsageStore.clear()
-    } catch {
-      fputs("Shared quota cache invalidation failed\n", stderr)
-    }
-    localUsageServer.invalidateSnapshot()
-    WidgetCenter.shared.reloadTimelines(
-      ofKind: SharedUsageConfiguration.widgetKind
-    )
-  }
-
-  func loadDocumentationPreview(
-    subscription: UsageSubscription = .codex
-  ) {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = .current
-    let previewDate = Date()
-    let previewValues: [Int64] = [
-      420_000, 760_000, 510_000, 1_240_000, 900_000, 1_520_000, 680_000,
-    ]
-    let dateFormatter = DateFormatter()
-    dateFormatter.calendar = calendar
-    dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-    dateFormatter.timeZone = calendar.timeZone
-    dateFormatter.dateFormat = "yyyy-MM-dd"
-    let previewBuckets = zip(-6...0, previewValues).compactMap {
-      offset, tokens -> DailyTokenUsage? in
-      guard
-        let day = calendar.date(
-          byAdding: .day,
-          value: offset,
-          to: previewDate
-        )
-      else { return nil }
-      return DailyTokenUsage(
-        startDate: dateFormatter.string(from: day),
-        tokens: tokens
-      )
-    }
-
-    selectedSubscription = subscription
-    snapshot = UsageSnapshot(
-      usedPercent: 64,
-      windowDurationMinutes: 10_080,
-      resetsAt: calendar.date(byAdding: .day, value: 3, to: previewDate),
-      planType: "pro",
-      limitName: "Codex",
-      reachedLimitType: nil,
-      tokenUsage: TokenUsage(
-        lifetimeTokens: 12_485_920,
-        peakDailyTokens: 1_840_000,
-        currentStreakDays: 8,
-        dailyBuckets: previewBuckets
-      )
-    )
-    lastUpdated = previewDate
-    resetRadar = ResetRadarSnapshot(
-      events: [],
-      forecast: GlobalResetForecast(
-        updatedAt: previewDate, percent24h: 18, percent48h: 31, confidence: "low"),
-      historyUpdatedAt: previewDate, fetchedAt: previewDate)
-    geminiQuota = GeminiQuotaSnapshot(
-      weekly: GeminiQuotaWindow(
-        remainingPercent: 62, resetsAt: previewDate.addingTimeInterval(5 * 86_400)),
-      fiveHour: GeminiQuotaWindow(
-        remainingPercent: 91, resetsAt: previewDate.addingTimeInterval(102 * 60)),
-      fetchedAt: previewDate
-    )
-    errorMessage = nil
-    isRefreshing = false
-  }
-
-  private var resetDates: [Date] {
-    guard let snapshot else { return [] }
-    return ([snapshot.resetsAt] + snapshot.additionalWindows.map(\.resetsAt)).compactMap { $0 }
-  }
-
-  private func scheduleNextRefresh() {
-    // Manual reads, wake and network recovery all replace the previous timer.
-    // Coalesce recovery events during a failing request into a single retry.
-    let delay =
-      recoveryRequested && consecutiveRefreshFailures > 0
-      ? 1 : UsageRefreshPolicy.delay(failures: consecutiveRefreshFailures, resets: resetDates)
-    nextRefresh = Task { [weak self] in
-      do {
-        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-      } catch {
-        return
-      }
-      guard !Task.isCancelled, let self else { return }
-      self.nextRefresh = nil
-      await self.refresh()
-    }
-  }
-
-  private static let launchAtLoginConfiguredKey = "launch-at-login-configured-v1"
 
   func refreshLaunchAtLoginStatus() {
     let status = SMAppService.mainApp.status
@@ -538,127 +740,86 @@ final class UsageViewModel: ObservableObject {
     refreshLaunchAtLoginStatus()
   }
 
-  private func persistWidgetPreferences() {
-    do {
-      try sharedWidgetPreferencesStore.save(
-        SharedWidgetPreferences(
-          languageCode: displayLanguage.rawValue,
-          subscriptionID: selectedSubscription.rawValue
-        )
-      )
-    } catch {
-      fputs("Widget preferences update failed: \(error)\n", stderr)
-    }
-  }
-
-  private func applyPendingDisplayLanguageIfNeeded() {
-    if let language = takePendingDisplayLanguage() {
-      commitDisplayLanguage(language)
-    }
-  }
-
-  private func takePendingDisplayLanguage() -> AppLanguage? {
-    guard languageTransition.isWaitingForRefresh else {
-      return nil
-    }
-
-    let result = languageTransition.finishRefreshing()
-    isLanguageSwitching = languageTransition.isWaitingForRefresh
-    if case .applied(let language) = result {
-      return language
-    }
-    return nil
-  }
-
-  private func updateDisplayLanguageState(_ language: AppLanguage) {
-    displayLanguage = language
-    languageDefaults.set(language.rawValue, forKey: AppLanguage.storageKey)
-    localUsageServer.updateLanguage(language.rawValue)
-    persistWidgetPreferences()
-  }
-
-  private func commitDisplayLanguage(_ language: AppLanguage) {
-    updateDisplayLanguageState(language)
-
-    if let snapshot {
-      publishWidgetSnapshot(
-        snapshot,
-        updatedAt: lastUpdated ?? Date()
-      )
-    } else {
-      WidgetCenter.shared.reloadTimelines(
-        ofKind: SharedUsageConfiguration.widgetKind
-      )
-    }
-  }
-
-  private func publishWidgetSnapshot(
-    _ snapshot: UsageSnapshot,
-    updatedAt: Date
+  // Deterministic sample data used only by the offline documentation renderer.
+  func loadDocumentationPreview(
+    subscription: UsageSubscription = .codex, scenario: String = "overview",
+    language: AppLanguage? = nil
   ) {
-    let hasTrustedQuotaMetadata =
-      snapshot.accountFingerprint != nil && snapshot.rateLimitsJSON != nil
-    var sharedSnapshot = SharedUsageSnapshot(
-      usedPercent: snapshot.usedPercent,
-      resetsAt: snapshot.resetsAt,
-      planType: snapshot.sharedPlanType,
-      limitName: "codex",
-      updatedAt: updatedAt,
-      windowDurationMinutes: snapshot.windowDurationMinutes,
-      languageCode: displayLanguage.rawValue,
-      subscriptionID: selectedSubscription.rawValue,
-      additionalWindows: snapshot.additionalWindows.map {
-        SharedUsageWindow(
-          id: "codex-\($0.windowDurationMinutes)-\($0.resetsAt?.timeIntervalSince1970 ?? 0)",
-          label: "codex",
-          usedPercent: $0.usedPercent,
-          windowDurationMinutes: $0.windowDurationMinutes,
-          resetsAt: $0.resetsAt
-        )
-      },
-      dailyTokenUsage: snapshot.tokenUsage?.reportedDailyBuckets.map {
-        recentDailyTokenUsage(from: $0, relativeTo: updatedAt)
-      },
-      lifetimeTokens: snapshot.tokenUsage?.lifetimeTokens,
-      accountFingerprint: hasTrustedQuotaMetadata
-        ? snapshot.accountFingerprint : nil,
-      rateLimitsJSON: hasTrustedQuotaMetadata
-        ? snapshot.rateLimitsJSON : nil,
-      quotaSourceVersion: hasTrustedQuotaMetadata ? 1 : nil
-    )
+    let end = Date(timeIntervalSince1970: 1_799_815_200)
+    return loadPreview(at: end, scenario: scenario, language: language)
+  }
 
-    if let encoded = try? JSONEncoder().encode(sharedSnapshot) {
-      if encoded.count > LocalUsageSnapshotBridgeConfiguration.maximumPayloadSize {
-        sharedSnapshot = sharedSnapshot.withoutQuotaMetadata()
+  func loadPreview(at end: Date, scenario: String, language: AppLanguage?) {
+    previewNow = end
+    previewScenario = scenario
+    displayLanguage = language ?? displayLanguage
+    languageTransition = LanguageTransitionState(current: displayLanguage)
+    ledger = MonitorLedger()
+    clock = .singapore
+    let weekly = end.addingTimeInterval(3 * 86400 + 4400)
+    let card = end.addingTimeInterval(19 * 3600)
+    let source = GeminiSource(name: "Antigravity", generation: "preview", usesCLI: false)
+    let hasCodex = scenario != "gemini-only"
+    let hasGemini = scenario != "codex-only"
+    let shortOnly = scenario == "short-only"
+    let daily = DailyTokenSeries.sevenDaysEnding(on: end, buckets: [], timeZone: clock.zone)
+    let bucketSamples = zip(
+      daily, [420_000, 760_000, 510_000, 1_240_000, 930_000, 1_520_000, 680_000]
+    )
+    .map { DailyTokenUsage(startDate: $0.startDate, tokens: Int64($1)) }
+    let first = scenario == "empty" ? 0 : 60
+    notificationsEnabled = false
+    for step in stride(from: first, through: 0, by: -1) {
+      let sample = end.addingTimeInterval(-Double(step * 180) - 12)
+      previewNow = sample
+      if hasCodex {
+        let used = 38.0 - (step <= 20 ? Double(step) * 0.8 : 16 + Double(step - 20) * 0.4)
+        let reset = scenario == "reset" ? end.addingTimeInterval(-3) : weekly
+        let quarter = UsageWindow(
+          id: "demo", label: "codex", usedPercent: 21,
+          windowDurationMinutes: 300, resetsAt: end.addingTimeInterval(7400))
+        let snapshot = UsageSnapshot(
+          usedPercent: scenario == "zero" ? 100 : used.rounded(),
+          windowDurationMinutes: shortOnly ? 300 : 10080,
+          resetsAt: shortOnly ? quarter.resetsAt : reset, planType: "pro", limitName: "Codex",
+          reachedLimitType: nil, additionalWindows: scenario == "four" ? [quarter] : [],
+          tokenUsage: TokenUsage(
+            lifetimeTokens: 12_485_920, peakDailyTokens: nil,
+            currentStreakDays: nil, dailyBuckets: bucketSamples),
+          accountFingerprint: "preview",
+          rateLimitsJSON:
+            "{\"rateLimitResetCredits\":{\"availableCount\":2,\"detailsComplete\":true,\"nextExpiresAt\":\(card.timeIntervalSince1970)}}",
+          observedAt: sample)
+        receiveCodex(snapshot, at: sample)
       }
-    } else {
-      sharedSnapshot = sharedSnapshot.withoutQuotaMetadata()
+      if hasGemini {
+        let quota = GeminiQuotaSnapshot(
+          weekly: GeminiQuotaWindow(
+            remainingPercent: 8.6 + Double(step) / 7, resetsAt: end.addingTimeInterval(84600)),
+          fiveHour: scenario == "partial"
+            ? nil
+            : GeminiQuotaWindow(
+              remainingPercent: 86 + Double(step) / 8,
+              resetsAt: end.addingTimeInterval(scenario == "reset" ? -3 : 13360)),
+          fetchedAt: sample.addingTimeInterval(-4))
+        receiveGemini(GeminiObservation(source: source, quota: quota))
+      }
+      if step == 12 && ["budget", "plan", "pace"].contains(scenario), let meter = codexMeters.first
+      {
+        startPlan(
+          meter: meter, target: end.addingTimeInterval(8 * 3600), reserve: 15, mode: .reserve)
+      }
     }
-
-    localUsageServer.update(sharedSnapshot)
-    // Display a verified cached reading without overwriting the last good
-    // account binding while the app-server is offline.
-    if snapshot.accountFingerprint != nil && snapshot.rateLimitsJSON == nil { return }
-    do {
-      try sharedUsageStore.save(sharedSnapshot)
-    } catch {
-      fputs("Widget snapshot update failed: \(error)\n", stderr)
-    }
-    WidgetCenter.shared.reloadTimelines(
-      ofKind: SharedUsageConfiguration.widgetKind
-    )
+    previewNow = end
+    if !hasCodex || scenario == "offline" { failCodex(CocoaError(.fileReadUnknown)) }
+    if !hasGemini || scenario == "offline" { receiveGemini(nil) }
+    resetRadar = ResetRadarSnapshot(
+      events: [],
+      forecast: GlobalResetForecast(
+        updatedAt: end, percent24h: 18, percent48h: 31, confidence: "low"),
+      historyUpdatedAt: end, fetchedAt: end)
+    notificationsEnabled = scenario == "alerts"
+    launchAtLoginEnabled = true
+    page = MonitorPage(rawValue: scenario) ?? (scenario == "form" ? .budget : .overview)
   }
-
-  private func recentDailyTokenUsage(
-    from buckets: [DailyTokenUsage],
-    relativeTo date: Date
-  ) -> [SharedDailyTokenUsage] {
-    DailyTokenSeries.sevenDaysEnding(on: date, buckets: buckets).map { bucket in
-      return SharedDailyTokenUsage(
-        startDate: bucket.startDate,
-        tokens: bucket.tokens
-      )
-    }
-  }
-
 }

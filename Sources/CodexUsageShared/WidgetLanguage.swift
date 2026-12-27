@@ -20,13 +20,13 @@ extension AppLanguage {
   }
 
   public var widgetDisplayName: String {
-    self == .simplifiedChinese ? "Codex 周限额" : "Codex Weekly Limit"
+    self == .simplifiedChinese ? "双订阅额度" : "Subscription quotas"
   }
 
   public var widgetDescription: String {
     self == .simplifiedChinese
-      ? "快速查看本周已用比例、剩余额度与重置时间。"
-      : "Quickly check weekly usage, remaining quota, and reset time."
+      ? "查看 Codex 与 Gemini 剩余额度和重置时间。"
+      : "Check Codex and Gemini quotas and reset times."
   }
 
   public func widgetResetText(_ date: Date?) -> String {
@@ -40,6 +40,7 @@ extension AppLanguage {
   ) -> String {
     let formatter = DateFormatter()
     formatter.locale = locale
+    formatter.timeZone = MonitorClock.singapore.zone
     formatter.dateFormat = "HH:mm"
     let time = formatter.string(from: date)
 

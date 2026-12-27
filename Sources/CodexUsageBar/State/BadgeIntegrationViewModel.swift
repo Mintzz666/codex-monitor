@@ -200,6 +200,7 @@ private struct CommandOutput: Sendable {
 
 struct BadgeIntegrationSettingsView: View {
   @ObservedObject var model: BadgeIntegrationViewModel
+  @AppStorage("monitor-clock") private var clock: MonitorClock = .singapore
   @AppStorage(AppLanguage.storageKey)
   private var storedLanguage = AppLanguage.systemDefault.rawValue
 
@@ -322,7 +323,7 @@ struct BadgeIntegrationSettingsView: View {
   }
 
   private func timeText(_ date: Date) -> String {
-    date.formatted(date: .omitted, time: .standard)
+    clock.format(date, "HH:mm:ss") + " " + clock.label(AppLanguage.resolve(storedLanguage))
   }
 
   private var connectionHint: String? {

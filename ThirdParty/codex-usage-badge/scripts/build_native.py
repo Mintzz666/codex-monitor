@@ -15,6 +15,8 @@ subprocess.run(['/usr/bin/xcrun', 'clang', '-fobjc-arc', '-O2', '-Wall', '-Wextr
                 '-framework', 'AppKit', '-framework', 'ApplicationServices',
                 'macos/startup/bridge.m', '-o', str(dest)], cwd=root, check=True)
 subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', str(dest)], check=True)
-subprocess.run(['/usr/bin/lipo', str(dest), '-verify_arch', 'arm64', 'x86_64'], check=True)
+archs = subprocess.check_output(['/usr/bin/lipo', '-archs', str(dest)], text=True).split()
+if sorted(archs) != ['arm64', 'x86_64']:
+    raise SystemExit('Invalid native startup helper architectures: ' + str(archs))
 subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(dest)], check=True)
 print('Built universal macOS startup helper (arm64 + x86_64)')

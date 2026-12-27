@@ -28,7 +28,15 @@ struct CodexUsageBarApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-  private let viewModel = UsageViewModel()
+  private lazy var viewModel: UsageViewModel = {
+    guard documentationSnapshotPath != nil else { return UsageViewModel() }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("OfflinePreview")
+    return UsageViewModel(
+      sharedUsageStore: SharedUsageStore(directoryURL: directory),
+      sharedWidgetPreferencesStore: SharedWidgetPreferencesStore(directoryURL: directory),
+      localUsageServer: LocalUsageSnapshotServer(ports: []),
+      languageDefaults: UserDefaults(suiteName: "com.example.offline-preview")!, fixture: true)
+  }()
   let badgeIntegrationModel = BadgeIntegrationViewModel()
   private var statusBarController: StatusBarController?
   private var wakeObserver: AnyCancellable?
@@ -67,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       .receive(on: RunLoop.main)
       .sink { [weak self] _ in
         Task { @MainActor [weak self] in
-          await self?.viewModel.refreshIfStale()
+          await self?.viewModel.refreshIfStale(maxAge: 0)
         }
       }
     Task {
@@ -77,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillTerminate(_ notification: Notification) {
     networkMonitor?.cancel()
+    viewModel.shutdown()
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -111,12 +120,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   private func renderDocumentationSnapshot(to path: String) {
     viewModel.loadDocumentationPreview(
-      subscription: documentationSubscription
+      subscription: documentationSubscription,
+      scenario: ProcessInfo.processInfo.environment["MONITOR_PREVIEW_SCENARIO"] ?? "overview",
+      language: documentationLanguage
     )
     Task {
-      if ProcessInfo.processInfo.environment["CODEX_USAGE_BAR_DOCUMENTATION_RADAR_LIVE"] == "1" {
-        await viewModel.refreshResetRadarIfStale(force: true)
-      }
       do {
         try DocumentationSnapshot.render(
           viewModel: viewModel,

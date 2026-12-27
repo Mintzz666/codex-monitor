@@ -23,17 +23,24 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
     var endpoint: BudgetReading
     var outcome: BudgetPlanStatus?
     var reserveAlerted = false
+    var paceAlerted: Bool?
   }
 
   public init(key: BudgetKey) {
     self.key = key
   }
 
+  // Recovered records are history, even when the app was relaunched quickly.
+  mutating func suspendUntilLiveReading(at now: Date) {
+    if unavailableSince == nil { unavailableSince = now }
+  }
+
   public func makePlan(
     at now: Date, targetAt: Date, reservePercent: Double, mode: BudgetPlanMode, id: UUID = UUID()
   ) -> BudgetPlan? {
     guard let latest = current(at: now), let reset = latest.resetsAt, let resetAnchor,
-      targetAt > max(now, latest.observedAt), targetAt <= reset, (0...100).contains(reservePercent)
+      targetAt > max(now, latest.observedAt), targetAt <= reset,
+      (0..<latest.remainingPercent).contains(reservePercent)
     else { return nil }
     return BudgetPlan(
       id: id, key: key, startedAt: now, targetAt: mode == .useUntilReset ? reset : targetAt,
@@ -86,7 +93,8 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
         outageAlerted = false
         shouldPersist = true
       }
-      let differentCycle = accepted.resetsAt != nil
+      let differentCycle =
+        accepted.resetsAt != nil
         && !BudgetSeries.sameReset(accepted.resetsAt, resetAnchor)
       if let previous, accepted != previous {
         let elapsed = accepted.observedAt.timeIntervalSince(previous.observedAt)
@@ -155,14 +163,18 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
       shouldPersist = true
     } else if let before = trackingBefore, let after = planTracking {
       let closingInterval = after.deadline.addingTimeInterval(-BudgetSeries.freshness)
-      if before.endpoint.observedAt <= closingInterval, after.endpoint.observedAt > closingInterval {
+      if before.endpoint.observedAt <= closingInterval, after.endpoint.observedAt > closingInterval
+      {
         shouldPersist = true
       }
     }
     let output = report(at: now, plan: plan)
-    let events = rolledBack ? [] : alerts(
-      output, at: now, settings: settings, cardExpiresAt: cardExpiresAt,
-      verifiedReset: verifiedReset, planEnded: planEnded)
+    let events =
+      rolledBack
+      ? []
+      : alerts(
+        output, at: now, settings: settings, cardExpiresAt: cardExpiresAt,
+        verifiedReset: verifiedReset, planEnded: planEnded)
     return BudgetUpdate(
       report: output, events: events, shouldPersist: shouldPersist || !events.isEmpty)
   }
@@ -214,9 +226,10 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
       tracking.deadline = min(tracking.deadline, earliestReset)
     }
     let matchesCycle = generation == plan.generation && resetAnchor == plan.resetAnchor
-    let balanceMatches = accepted.map {
-      $0.resetsAt != nil && $0.remainingPercent <= tracking.endpoint.remainingPercent
-    } ?? false
+    let balanceMatches =
+      accepted.map {
+        $0.resetsAt != nil && $0.remainingPercent <= tracking.endpoint.remainingPercent
+      } ?? false
     if let accepted, matchesCycle, balanceMatches,
       accepted.observedAt >= tracking.endpoint.observedAt, accepted.observedAt <= tracking.deadline
     {
@@ -227,18 +240,28 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
       let deadlineAge = now.timeIntervalSince(tracking.deadline)
       let endpointAge = tracking.deadline.timeIntervalSince(tracking.endpoint.observedAt)
       // A newly observed cycle after the deadline does not invalidate a recent pre-deadline read.
-      let changedAfterDeadline = priorGeneration == plan.generation && priorResetAnchor == plan.resetAnchor
+      let changedAfterDeadline =
+        priorGeneration == plan.generation && priorResetAnchor == plan.resetAnchor
         && resetAnchor != priorResetAnchor
         && (accepted.map { $0.observedAt >= tracking.deadline } ?? false)
       let resumedBeforeDeadline = accepted.map { $0.observedAt <= tracking.deadline } ?? false
-      let hadInterruption = discontinuous || (interruptedAt.map { $0 <= tracking.deadline } ?? false)
+      let hadInterruption =
+        discontinuous || (interruptedAt.map { $0 <= tracking.deadline } ?? false)
       let offlineAtDeadline = hadInterruption && !resumedBeforeDeadline
-      if !rolledBack, accepted != nil, !offlineAtDeadline,
+      // A decline through the reserve between the two observations cannot
+      // be placed on one side of the deadline. Do not report false success.
+      let crossedBetweenReads =
+        matchesCycle && tracking.endpoint.remainingPercent >= plan.reservePercent
+        && (accepted.map {
+          $0.observedAt > tracking.deadline && $0.remainingPercent < plan.reservePercent
+        } ?? false)
+      if !rolledBack, accepted != nil, !offlineAtDeadline, !crossedBetweenReads,
         (matchesCycle && balanceMatches) || changedAfterDeadline,
         (0..<BudgetSeries.freshness).contains(deadlineAge),
         (0..<BudgetSeries.freshness).contains(endpointAge)
       {
-        tracking.outcome = tracking.endpoint.remainingPercent >= plan.reservePercent
+        tracking.outcome =
+          tracking.endpoint.remainingPercent >= plan.reservePercent
           ? .completed : .completedBelowReserve
       } else {
         tracking.outcome = .endedUnverified
@@ -262,7 +285,7 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
         status: outcome, targetAt: deadline,
         consumedPercent: verified ? planDrop(plan, from: tracking.endpoint) : nil,
         budgetRemainingPercent: verified ? remainingBudget(plan, from: tracking.endpoint) : nil,
-        suggestedRatePerHour: nil, risk: .ended)
+        suggestedRatePerHour: nil, projectedRemaining: nil, risk: .ended)
     }
     let hours = deadline.timeIntervalSince(now) / 3600
     let lastBalance = tracking?.endpoint.remainingPercent ?? plan.baseline.remainingPercent
@@ -272,7 +295,7 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
     else {
       return BudgetPlanProgress(
         status: .unavailable, targetAt: deadline, consumedPercent: nil, budgetRemainingPercent: nil,
-        suggestedRatePerHour: nil, risk: .unknown)
+        suggestedRatePerHour: nil, projectedRemaining: nil, risk: .unknown)
     }
     let available = remainingBudget(plan, from: reading)
     let suggested = available / hours
@@ -286,10 +309,23 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
     } else {
       risk = .unknown
     }
+    let projection: ClosedRange<Double>?
+    if let slow = rates.map(\.slowRate).min(), slow > 0,
+      let fast = rates.map(\.fastRate).max(), fast.isFinite
+    {
+      let horizon = deadline.timeIntervalSince(reading.observedAt) / 3600
+      let lower = max(0, reading.remainingPercent - reading.resolution / 2 - fast * horizon)
+      let upper = min(
+        100, max(0, reading.remainingPercent + reading.resolution / 2 - slow * horizon))
+      projection = lower <= upper ? lower...upper : nil
+    } else {
+      projection = nil
+    }
     return BudgetPlanProgress(
       status: available == 0 ? .atReserve : .active, targetAt: deadline,
       consumedPercent: planDrop(plan, from: reading),
-      budgetRemainingPercent: available, suggestedRatePerHour: suggested, risk: risk)
+      budgetRemainingPercent: available, suggestedRatePerHour: suggested,
+      projectedRemaining: projection, risk: risk)
   }
 
   private func planDrop(_ plan: BudgetPlan, from reading: BudgetReading) -> Double? {
@@ -324,7 +360,8 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
     }
     if let current {
       if enabled.contains(.lowQuota), (0...100).contains(settings.lowQuotaThreshold),
-        current.remainingPercent <= settings.lowQuotaThreshold, cycleAlerts.insert(.lowQuota).inserted
+        current.remainingPercent <= settings.lowQuotaThreshold,
+        cycleAlerts.insert(.lowQuota).inserted
       {
         events.append(event(.lowQuota))
       }
@@ -338,7 +375,8 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
       }
       if enabled.contains(.acceleratedUse), !cycleAlerts.contains(.acceleratedUse),
         let recent = BudgetSeries.measurement(endingAt: current, period: 1800, samples: samples),
-        let preceding = BudgetSeries.measurement(endingAt: recent.start, period: 1800, samples: samples),
+        let preceding = BudgetSeries.measurement(
+          endingAt: recent.start, period: 1800, samples: samples),
         recent.slowRate >= preceding.fastRate * 1.8, recent.slowRate - preceding.fastRate >= 6
       {
         cycleAlerts.insert(.acceleratedUse)
@@ -346,7 +384,7 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
       }
     }
     if enabled.contains(.unavailable), let unavailableSince, !outageAlerted,
-      now.timeIntervalSince(unavailableSince) >= 10 * 60,
+      now.timeIntervalSince(unavailableSince) >= 5 * 60,
       lastOutageAlert.map({ now.timeIntervalSince($0) >= 30 * 60 }) ?? true
     {
       outageAlerted = true
@@ -360,6 +398,12 @@ public struct BudgetMonitor: Codable, Equatable, Sendable {
       cardAlerts.append(cardExpiresAt)
       cardAlerts = Array(cardAlerts.suffix(4))
       events.append(event(.cardExpiry, relatedAt: cardExpiresAt))
+    }
+    if enabled.contains(.planPace), report.plan?.risk == .pacingTooFast,
+      planTracking?.paceAlerted != true
+    {
+      planTracking?.paceAlerted = true
+      events.append(event(.planPace, relatedAt: report.plan?.targetAt))
     }
     if enabled.contains(.planReserve), report.plan?.status == .atReserve,
       planTracking?.reserveAlerted == false

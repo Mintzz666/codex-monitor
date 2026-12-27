@@ -73,3 +73,24 @@ test('unchanged token data only renews freshness in each renderer', async () => 
   assert.match(a.writes[2], /\.renew\(102\)/);
   assert.match(b.writes[2], /\.update\(/);
 });
+
+test('reordering the same threads only renews the snapshot', async () => {
+  let ids = [first, second];
+  let now = 100;
+  const sent = [];
+  const session = { evaluate: async text => {
+    if (text.includes('requestedIds')) return { result: { value: ids } };
+    sent.push(text);
+  }};
+  const injector = { sessions: new Map([['local', session]]) };
+  const reader = { read: () => ({ ok: true, totals: { [first]: 7, [second]: 8 },
+    projectNames: { [second]: 'fixture' }, checkedAt: ++now }) };
+  await refreshThreadTokens(injector, reader);
+  ids = [second, first, first];
+  await refreshThreadTokens(injector, reader);
+  assert.match(sent[0], /\.update\(/);
+  assert.match(sent[1], /\.renew\(102\)/);
+  ids = [first];
+  await refreshThreadTokens(injector, reader);
+  assert.match(sent[2], /\.update\(/);
+});

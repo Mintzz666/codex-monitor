@@ -279,7 +279,10 @@ enum SharedQuotaChecks {
       """#.replacingOccurrences(of: "\n", with: "")
     func fixture(_ reply: String, delay: String = ":") throws -> URL {
       let timedSummary = summary.replacingOccurrences(of: "RESET_EPOCH", with: "'\"$reset\"'")
-      let reset = delay == ":" ? "reset=1893456000" : """
+      let reset =
+        delay == ":"
+        ? "reset=1893456000"
+        : """
         previous=$(/bin/date +%s)
         now=$previous
         while [ "$now" = "$previous" ]; do

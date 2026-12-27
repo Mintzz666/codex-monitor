@@ -12,7 +12,9 @@ struct CodexUsageVerifier {
       try await verifyAppServerCompatibility()
       try await SharedQuotaChecks.run()
       try await NetworkChecks.run()
-      // Register budget verification here when the budget target is integrated.
+      try BudgetChecks.run()
+      print("PASS 预算监测引擎与周期边界")
+      try MonitorChecks.run()
       try await verifyLocalSnapshotBridge()
       try await verifySegmentedWidgetResponse()
       try await verifyListenerRecovery()
@@ -197,7 +199,8 @@ struct CodexUsageVerifier {
     try expect(
       !UsageRefreshPolicy.isFresh(updatedAt: now, resets: dates, maxAge: 60, now: now)
         && UsageRefreshPolicy.isFresh(updatedAt: now, resets: [boundary], maxAge: 60, now: now)
-        && !UsageRefreshPolicy.isFresh(updatedAt: now, resets: [boundary], maxAge: 60, now: boundary)
+        && !UsageRefreshPolicy.isFresh(
+          updatedAt: now, resets: [boundary], maxAge: 60, now: boundary)
         && !UsageRefreshPolicy.isFresh(updatedAt: boundary, resets: [], maxAge: 60, now: now),
       "任何已到重置时间的窗口待核实，包括采集时就已过期的重置")
     try expect(
@@ -269,7 +272,8 @@ struct CodexUsageVerifier {
         && shortUsage.additionalWindows.map(\.windowDurationMinutes) == [60],
       "权威组缺周窗时首选 300 分钟，保留该组其余有效时长")
     let custom = try decodeRateLimits(
-      #"{"rateLimitsByLimitId":{"codex":{"primary":false,"secondary":{"usedPercent":11,"windowDurationMins":90}}}}"#)
+      #"{"rateLimitsByLimitId":{"codex":{"primary":false,"secondary":{"usedPercent":11,"windowDurationMins":90}}}}"#
+    )
     let customUsage = try WeeklyUsageSelector.select(from: custom, accountPlanType: nil)
     try expect(
       customUsage.usedPercent == 11 && customUsage.windowDurationMinutes == 90,
@@ -733,12 +737,14 @@ struct CodexUsageVerifier {
     try expect(
       (try? AntigravityQuotaClient.decodeCLI(agentTurnOutput)) == nil, "只接受零对话轮次的 CLI 用量命令")
 
-    let split = try AntigravityQuotaClient.decode(Data(#"""
-      {"groups":[false,{"displayName":"Other","buckets":[
-        {"window":"weekly","remainingFraction":0.12}]},
-        {"buckets":[null,{"bucketId":"gemini-5h"}]},
-        {"buckets":[{"bucketId":"gemini-weekly","resetTime":"1970-01-01T00:00:00Z"}]}]}
-      """#.utf8), fetchedAt: now)
+    let split = try AntigravityQuotaClient.decode(
+      Data(
+        #"""
+        {"groups":[false,{"displayName":"Other","buckets":[
+          {"window":"weekly","remainingFraction":0.12}]},
+          {"buckets":[null,{"bucketId":"gemini-5h"}]},
+          {"buckets":[{"bucketId":"gemini-weekly","resetTime":"1970-01-01T00:00:00Z"}]}]}
+        """#.utf8), fetchedAt: now)
     try expect(
       !split.isPartial && split.weekly?.remainingPercent == 100
         && split.fiveHour?.remainingPercent == 100 && split.fetchedAt == now,
@@ -752,28 +758,34 @@ struct CodexUsageVerifier {
       #""resetTime":"unknown""#, #""resetTime":"1969-01-01T00:00:00Z""#,
       #""window":23"#,
     ] {
-      let partial = try AntigravityQuotaClient.decode(Data(#"""
-        {"groups":[{"buckets":[{"bucketId":"gemini-weekly",\#(malformed)}]},
-          {"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":0.9},
-            {"bucketId":"gemini-5h","remainingFraction":0.7}]}]}
-        """#.utf8), fetchedAt: now)
+      let partial = try AntigravityQuotaClient.decode(
+        Data(
+          #"""
+          {"groups":[{"buckets":[{"bucketId":"gemini-weekly",\#(malformed)}]},
+            {"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":0.9},
+              {"bucketId":"gemini-5h","remainingFraction":0.7}]}]}
+          """#.utf8), fetchedAt: now)
       try expect(
         partial.isPartial && partial.weekly == nil && partial.fiveHour?.remainingPercent == 70,
         "Gemini 仍保留可读窗口，拒绝将畸形精确桶作省略值或从其他桶替代")
     }
 
-    let alias = try AntigravityQuotaClient.decode(Data(#"""
-      {"groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly"},
-        {"window":"5h","remainingFraction":0.5}]}]}
-      """#.utf8), fetchedAt: now)
+    let alias = try AntigravityQuotaClient.decode(
+      Data(
+        #"""
+        {"groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly"},
+          {"window":"5h","remainingFraction":0.5}]}]}
+        """#.utf8), fetchedAt: now)
     try expect(
       alias.isPartial && alias.weekly == nil && alias.fiveHour?.remainingPercent == 50,
       "Gemini Models 可按窗口别名读取明确数值，别名缺字段不推断为满额")
-    let duplicate = try AntigravityQuotaClient.decode(Data(#"""
-      {"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.44},
-        {"bucketId":"gemini-weekly","remainingFraction":0.1}]},
-        {"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]}]}
-      """#.utf8), fetchedAt: now)
+    let duplicate = try AntigravityQuotaClient.decode(
+      Data(
+        #"""
+        {"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.44},
+          {"bucketId":"gemini-weekly","remainingFraction":0.1}]},
+          {"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]}]}
+        """#.utf8), fetchedAt: now)
     try expect(
       duplicate.isPartial && duplicate.weekly == nil && duplicate.fiveHour?.remainingPercent == 44,
       "重复的精确 Gemini 周额度冲突时只接受可确认的 5 小时值")

@@ -172,7 +172,7 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     guard let date else {
       return text(.notRefreshed)
     }
-    if Calendar.current.isDate(date, inSameDayAs: now) {
+    if MonitorClock.singapore.calendar.isDate(date, inSameDayAs: now) {
       return format(date, dateFormat: "HH:mm:ss")
     }
     return format(date, dateFormat: self == .simplifiedChinese ? "M月d日 HH:mm" : "MMM d, HH:mm")
@@ -220,6 +220,8 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     }
 
     let exactTranslations = [
+      "Codex 返回了限额数据，但缺少有效的限额周期": "Codex returned quota data without a valid window duration",
+      "Codex 限额窗口缺少有效的使用百分比": "The Codex quota window is missing a valid usage percentage",
       "读取 Codex 限额超时": "Timed out while reading the Codex limit",
       "Codex 当前未登录 ChatGPT": "Codex is not signed in to ChatGPT",
       "Codex 账号在读取期间发生变化，额度数据已丢弃并可重试":
@@ -264,6 +266,7 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
   private func format(_ date: Date, dateFormat: String) -> String {
     let formatter = DateFormatter()
     formatter.locale = locale
+    formatter.timeZone = MonitorClock.singapore.zone
     formatter.dateFormat = dateFormat
     return formatter.string(from: date)
   }

@@ -51,7 +51,8 @@ enum NetworkChecks {
           esac
         done
         """#)
-    let snapshot = try await CodexAppServerClient(executableURL: executable, timeout: 6).fetchUsage()
+    let snapshot = try await CodexAppServerClient(executableURL: executable, timeout: 6)
+      .fetchUsage()
     let now = Date()
     let shortReset = snapshot.additionalWindows.first?.resetsAt
     try expect(
@@ -160,7 +161,8 @@ enum NetworkChecks {
     let usageStarted = readInteger(at: started) != nil
     try expect(
       timedOut == nil && usageStarted && elapsed < 3.1,
-      "Gemini CLI 版本与用量共用单次总时限（\(elapsed.formatted(.number.precision(.fractionLength(2)))) 秒，已启动用量 \(usageStarted)）")
+      "Gemini CLI 版本与用量共用单次总时限（\(elapsed.formatted(.number.precision(.fractionLength(2)))) 秒，已启动用量 \(usageStarted)）"
+    )
 
     try FileManager.default.removeItem(at: started)
     let client = AntigravityQuotaClient(hubTimeout: 1, cliTimeout: 20)

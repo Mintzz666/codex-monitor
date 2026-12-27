@@ -9,6 +9,7 @@ final class StatusBarController: NSObject {
   private let badgeIntegrationModel: BadgeIntegrationViewModel
   private let statusItem: NSStatusItem
   private let popover = NSPopover()
+  private var measuredHeight: CGFloat = 0
   private var cancellables = Set<AnyCancellable>()
 
   init(viewModel: UsageViewModel, badgeIntegrationModel: BadgeIntegrationViewModel) {
@@ -32,6 +33,17 @@ final class StatusBarController: NSObject {
   private func configurePopover() {
     let scrollableContent = ScrollView(.vertical) {
       menuContent.fixedSize(horizontal: false, vertical: true)
+        .background(
+          GeometryReader { proxy in
+            Color.clear.preference(key: PopoverHeightKey.self, value: proxy.size.height)
+          })
+    }
+    .onPreferenceChange(PopoverHeightKey.self) { [weak self] height in
+      Task { @MainActor in
+        guard let self, height > 0 else { return }
+        self.measuredHeight = height
+        if self.popover.isShown { self.resizePopoverToFitContent() }
+      }
     }
     .frame(width: UsageMenuView.width)
     let controller = NSHostingController(rootView: scrollableContent)
@@ -53,15 +65,18 @@ final class StatusBarController: NSObject {
   }
 
   private func resizePopoverToFitContent() {
-    let measurement = NSHostingController(
-      rootView: menuContent.fixedSize(horizontal: false, vertical: true)
-    )
+    if measuredHeight <= 0 {
+      let measurement = NSHostingView(
+        rootView: menuContent.fixedSize(horizontal: false, vertical: true))
+      measuredHeight = measurement.fittingSize.height
+    }
     let availableHeight =
       statusItem.button?.window?.screen?.visibleFrame.height
       ?? NSScreen.main?.visibleFrame.height ?? 900
-    let contentHeight = ceil(measurement.view.fittingSize.height)
+    let contentHeight = ceil(measuredHeight)
     let height = min(contentHeight, max(240, availableHeight - 40))
-    popover.contentSize = NSSize(width: UsageMenuView.width, height: height)
+    let size = NSSize(width: UsageMenuView.width, height: height)
+    if size != popover.contentSize { popover.contentSize = size }
   }
 
   private func configureStatusButton() {
@@ -85,7 +100,6 @@ final class StatusBarController: NSObject {
       .sink { [weak self] in
         guard let self else { return }
         self.updateStatusButton()
-        if self.popover.isShown { self.resizePopoverToFitContent() }
       }
       .store(in: &cancellables)
   }
@@ -93,13 +107,9 @@ final class StatusBarController: NSObject {
   private func updateStatusButton() {
     guard let button = statusItem.button else { return }
     button.title = " \(viewModel.menuBarText)"
-    let language = viewModel.displayLanguage
-    let status = [
-      viewModel.errorDisplayText(for: language), viewModel.lastUpdatedDisplayText(for: language),
-    ]
-    .compactMap { $0 }.joined(separator: "\n")
-    button.toolTip = "\(language.text(.menuBarAccessibility)) · \(viewModel.menuBarText)\n\(status)"
-    button.appearsDisabled = viewModel.errorMessage != nil || viewModel.isShowingCachedQuota
+    let status = viewModel.handoffText(at: viewModel.now)
+    button.toolTip = status
+    button.appearsDisabled = !viewModel.allMeters.contains { $0.current(at: viewModel.now) != nil }
     button.setAccessibilityLabel(
       viewModel.displayLanguage.text(.menuBarAccessibility)
     )
@@ -111,8 +121,9 @@ final class StatusBarController: NSObject {
     if popover.isShown {
       popover.performClose(nil)
     } else {
+      viewModel.notice = nil
       viewModel.refreshLaunchAtLoginStatus()
-      badgeIntegrationModel.refresh()
+      if viewModel.page == .preferences { badgeIntegrationModel.refresh() }
       Task { await viewModel.refreshIfStale() }
       resizePopoverToFitContent()
       popover.show(
@@ -139,4 +150,9 @@ final class StatusBarController: NSObject {
     image.isTemplate = true
     return image
   }()
+}
+
+private struct PopoverHeightKey: PreferenceKey {
+  static var defaultValue: CGFloat = 0
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }

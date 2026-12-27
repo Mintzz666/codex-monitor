@@ -51,16 +51,33 @@ static NSDictionary *argumentsState(pid_t pid) {
 static NSString *identity(NSRunningApplication *a) {
     return [NSString stringWithFormat:@"%d:%.0f", a.processIdentifier, a.launchDate.timeIntervalSince1970*1000];
 }
-static NSDictionary *applicationState(NSString *path) {
+static NSDictionary *stateForApplications(NSString *path, NSArray<NSRunningApplication *> *applications) {
     NSMutableArray *apps = [NSMutableArray array];
     NSWorkspace *w = NSWorkspace.sharedWorkspace;
-    for (NSRunningApplication *a in w.runningApplications) {
+    for (NSRunningApplication *a in applications) {
         if (!matches(a,path) || !a.launchDate) continue;
         NSDictionary *args = argumentsState(a.processIdentifier);
         [apps addObject:@{@"pid":@(a.processIdentifier), @"key":identity(a), @"launchedAt":@(a.launchDate.timeIntervalSince1970*1000), @"finishedLaunching":@(a.finishedLaunching), @"argumentsKnown":args[@"known"], @"debugPort":args[@"port"] ?: NSNull.null}];
     }
     return @{@"apps":apps, @"frontmostPid":@(w.frontmostApplication.processIdentifier)};
 }
+static NSDictionary *applicationState(NSString *path) {
+    return stateForApplications(path, NSWorkspace.sharedWorkspace.runningApplications);
+}
+
+// Workspace launch notifications may omit background-only apps. KVO also
+// covers those apps. Use the fallback timer only to reconcile missed changes.
+@interface RunningListObserver : NSObject
+@property(nonatomic,copy) dispatch_block_t changed;
+@end
+@implementation RunningListObserver
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    (void)keyPath; (void)object; (void)change; (void)context;
+    dispatch_async(dispatch_get_main_queue(), self.changed);
+}
+@end
+
 static NSDictionary *withInputState(NSDictionary *state) {
     NSMutableDictionary *current = [state mutableCopy];
     current[@"inputStamp"] = inputStamp();
@@ -118,8 +135,17 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         NSNotificationCenter *center=NSWorkspace.sharedWorkspace.notificationCenter;
         __block NSDictionary *previous=nil;
         __block NSTimeInterval lastEmit=0;
+        __block NSString *bundleID = [NSBundle bundleWithPath:path].bundleIdentifier;
         void (^check)(BOOL)=^(BOOL force){
-            NSDictionary *state=applicationState(path);
+            // Filter on the bundle only for passive watching. Canonical path
+            // and executable matching are still required, as are full scans
+            // for all user-input, quit and launch guards.
+            if (!bundleID.length && [NSFileManager.defaultManager fileExistsAtPath:path]) {
+                bundleID = [NSBundle bundleWithPath:path].bundleIdentifier;
+            }
+            NSArray *candidates = bundleID.length
+                ? [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleID] : @[];
+            NSDictionary *state = stateForApplications(path, candidates);
             NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
             if (force || ![state isEqual:previous] || now-lastEmit>=30) {
                 previous=state;
@@ -127,6 +153,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 output(withInputState(state));
             }
         };
+        RunningListObserver *observer = [RunningListObserver new];
+        observer.changed = ^{ check(NO); };
+        [NSWorkspace.sharedWorkspace addObserver:observer forKeyPath:@"runningApplications" options:0 context:NULL];
         for (NSString *name in @[NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidActivateApplicationNotification]) {
             [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
                 NSRunningApplication *a=note.userInfo[NSWorkspaceApplicationKey];
@@ -148,7 +177,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         }];
         fallback.tolerance=0.1;
         check(YES);
-        [application run]; return 0;
+        [application run];
+        [NSWorkspace.sharedWorkspace removeObserver:observer forKeyPath:@"runningApplications"];
+        return 0;
     }
     if ([action isEqualToString:@"quit"] && argc==6) {
         NSRunningApplication *a=[NSRunningApplication runningApplicationWithProcessIdentifier:atoi(argv[3])];

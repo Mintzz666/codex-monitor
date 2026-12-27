@@ -143,9 +143,10 @@ public enum ResetRadarParser {
   }
 
   private static func officialPostURL(_ raw: String, id: String) -> URL? {
+    let hosts = ["x.com", "www.x.com", "twitter.com", "www.twitter.com"]
     guard !id.isEmpty, id.allSatisfy({ $0.isASCII && $0.isNumber }),
       let url = URL(string: raw), url.scheme == "https",
-      ["x.com", "www.x.com", "twitter.com", "www.twitter.com"].contains(url.host?.lowercased() ?? ""),
+      hosts.contains(url.host?.lowercased() ?? ""),
       url.user == nil, url.password == nil, url.port == nil,
       url.query == nil, url.fragment == nil,
       url.path == "/thsottiaux/status/\(id)"
@@ -209,8 +210,10 @@ public actor ResetRadarClient {
   private func request(_ path: String) async throws -> Data {
     var request = URLRequest(url: Self.sourceURL.appendingPathComponent(path))
     request.setValue("application/json", forHTTPHeaderField: "Accept")
+    let version =
+      Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.8.0"
     request.setValue(
-      "CodexMonitor/1.4.6 (+https://github.com/Mintzz666/codex-monitor)",
+      "CodexMonitor/\(version) (+https://github.com/Mintzz666/codex-monitor)",
       forHTTPHeaderField: "User-Agent"
     )
     let (data, response) = try await session.data(for: request)
@@ -223,7 +226,8 @@ public actor ResetRadarClient {
       let formatter = DateFormatter()
       formatter.locale = Locale(identifier: "en_US_POSIX")
       formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
-      let requestedPause = seconds?.isFinite == true
+      let requestedPause =
+        seconds?.isFinite == true
         ? seconds! : formatter.date(from: raw)?.timeIntervalSinceNow ?? 300
       retryAfter = Date().addingTimeInterval(max(300, requestedPause))
       throw ResetRadarError.rateLimited

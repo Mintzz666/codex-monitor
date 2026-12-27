@@ -12,19 +12,24 @@ public struct LocalUsageSnapshotPayload: Codable, Equatable, Sendable {
   public let snapshot: SharedUsageSnapshot?
   public let languageCode: String?
   public let geminiQuota: GeminiQuotaSnapshot?
+  public let usesLocalTime: Bool
 
   public init(
     snapshot: SharedUsageSnapshot?,
     languageCode: String?,
-    geminiQuota: GeminiQuotaSnapshot? = nil
+    geminiQuota: GeminiQuotaSnapshot? = nil,
+    usesLocalTime: Bool = false
   ) {
     self.snapshot = snapshot
     self.languageCode = languageCode
     self.geminiQuota = geminiQuota
+    self.usesLocalTime = usesLocalTime
   }
 
   private enum LegacyKeys: String, CodingKey { case usedPercent, updatedAt }
-  private enum CodingKeys: String, CodingKey { case snapshot, languageCode, geminiQuota }
+  private enum CodingKeys: String, CodingKey {
+    case snapshot, languageCode, geminiQuota, usesLocalTime, bridgeVersion
+  }
 
   public init(from decoder: Decoder) throws {
     let legacy = try decoder.container(keyedBy: LegacyKeys.self)
@@ -34,18 +39,33 @@ public struct LocalUsageSnapshotPayload: Codable, Equatable, Sendable {
       return
     }
     let fields = try decoder.container(keyedBy: CodingKeys.self)
-    let snapshot = try fields.decodeIfPresent(SharedUsageSnapshot.self, forKey: .snapshot)
-    let language = try fields.decodeIfPresent(String.self, forKey: .languageCode)
-    let gemini = try fields.decodeIfPresent(GeminiQuotaSnapshot.self, forKey: .geminiQuota)
-    guard fields.contains(.snapshot) || language != nil || gemini != nil else {
+    if fields.contains(.bridgeVersion), try fields.decode(Int.self, forKey: .bridgeVersion) != 2 {
+      throw DecodingError.dataCorrupted(
+        .init(
+          codingPath: decoder.codingPath,
+          debugDescription: "Unsupported Monitor bridge version"))
+    }
+    // Malformed optional data from one provider cannot suppress the other.
+    let snapshot = try? fields.decode(SharedUsageSnapshot.self, forKey: .snapshot)
+    let language = try? fields.decode(String.self, forKey: .languageCode)
+    let gemini = try? fields.decode(GeminiQuotaSnapshot.self, forKey: .geminiQuota)
+    let explicitClear =
+      fields.contains(.snapshot) && (try? fields.decodeNil(forKey: .snapshot)) == true
+    let preferencesOnly =
+      !fields.contains(.snapshot) && !fields.contains(.geminiQuota) && language != nil
+    guard snapshot != nil || gemini != nil || explicitClear || preferencesOnly else {
       throw DecodingError.dataCorrupted(
         .init(codingPath: decoder.codingPath, debugDescription: "Unrecognized Monitor snapshot"))
     }
-    self.init(snapshot: snapshot, languageCode: language, geminiQuota: gemini)
+    self.init(
+      snapshot: snapshot, languageCode: language, geminiQuota: gemini,
+      usesLocalTime: (try? fields.decode(Bool.self, forKey: .usesLocalTime)) ?? false)
   }
 
   public func encode(to encoder: Encoder) throws {
     var fields = encoder.container(keyedBy: CodingKeys.self)
+    try fields.encode(2, forKey: .bridgeVersion)
+    try fields.encode(usesLocalTime, forKey: .usesLocalTime)
     try fields.encode(snapshot, forKey: .snapshot)
     try fields.encodeIfPresent(languageCode, forKey: .languageCode)
     try fields.encodeIfPresent(geminiQuota, forKey: .geminiQuota)
@@ -61,6 +81,7 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
 
   private var snapshot: SharedUsageSnapshot?
   private var languageCode: String?
+  private var usesLocalTime = false
   private var geminiQuota: GeminiQuotaSnapshot?
   private var listener: NWListener?
   private var connections: [ObjectIdentifier: NWConnection] = [:]
@@ -117,8 +138,9 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
     snapshotLock.unlock()
   }
 
-  public func updateLanguage(_ languageCode: String) {
+  public func updateLanguage(_ languageCode: String, usesLocalTime: Bool = false) {
     snapshotLock.lock()
+    self.usesLocalTime = usesLocalTime
     self.languageCode = languageCode
     snapshotLock.unlock()
   }
@@ -230,33 +252,23 @@ public final class LocalUsageSnapshotServer: @unchecked Sendable {
     let snapshot = self.snapshot
     let languageCode = self.languageCode
     let geminiQuota = self.geminiQuota
+    let usesLocalTime = self.usesLocalTime
     snapshotLock.unlock()
 
-    let data: Data?
-    if let geminiQuota, !geminiQuota.isStale(),
-      let combined = try? JSONEncoder().encode(
-        LocalUsageSnapshotPayload(
-          snapshot: snapshot, languageCode: languageCode, geminiQuota: geminiQuota)
-      ),
-      combined.count <= LocalUsageSnapshotBridgeConfiguration.maximumPayloadSize
-    {
-      data = combined
-    } else if let snapshot {
-      data = try? JSONEncoder().encode(snapshot)
-    } else if let languageCode {
-      data = try? JSONEncoder().encode(
-        LocalUsageSnapshotPayload(
-          snapshot: nil,
-          languageCode: languageCode
-        )
+    // The envelope always carries the same contract. A missing Codex login must
+    // not suppress the other subscription. Trim optional data before dropping it.
+    func encode(_ value: SharedUsageSnapshot?) -> Data? {
+      let payload = LocalUsageSnapshotPayload(
+        snapshot: value, languageCode: languageCode,
+        geminiQuota: geminiQuota?.isStale() == false ? geminiQuota : nil,
+        usesLocalTime: usesLocalTime
       )
-    } else {
-      data = nil
+      guard let bytes = try? JSONEncoder().encode(payload),
+        bytes.count <= LocalUsageSnapshotBridgeConfiguration.maximumPayloadSize
+      else { return nil }
+      return bytes
     }
-
-    guard
-      let data,
-      data.count <= LocalUsageSnapshotBridgeConfiguration.maximumPayloadSize
+    guard let data = encode(snapshot) ?? encode(snapshot?.withoutQuotaMetadata()) ?? encode(nil)
     else {
       finish(connection, identifier: identifier)
       return

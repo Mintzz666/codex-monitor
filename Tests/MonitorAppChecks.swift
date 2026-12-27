@@ -1,0 +1,444 @@
+import AppKit
+import CodexUsageCore
+import CodexUsageShared
+import SwiftUI
+
+// Only exercises fixture models and in-process AppKit objects. No AX calls
+// to another app, real status item, application group, or user interface.
+@main
+@MainActor
+struct MonitorAppChecks {
+  static let base = Date(timeIntervalSince1970: 1_799_815_200)
+  static let output = URL(
+    fileURLWithPath: ProcessInfo.processInfo.environment["MONITOR_TEST_OUTPUT"]!, isDirectory: true)
+  static let dir = output.appendingPathComponent("monitor-native-fixture")
+  static let language = AppLanguage.simplifiedChinese
+
+  static func fixture(_ scenario: String = "overview", lang: AppLanguage = .simplifiedChinese)
+    -> UsageViewModel
+  {
+    let model = UsageViewModel(
+      sharedUsageStore: SharedUsageStore(directoryURL: dir),
+      sharedWidgetPreferencesStore: SharedWidgetPreferencesStore(directoryURL: dir),
+      localUsageServer: LocalUsageSnapshotServer(ports: []),
+      displayLanguage: lang,
+      languageDefaults: UserDefaults(suiteName: "com.example.monitor-test-\(UUID())")!,
+      ledgerURL: dir.appendingPathComponent("history"), fixture: true)
+    check(
+      model.clock == .singapore && model.menuStyle == .dual && !model.notificationsEnabled,
+      "default settings")
+    model.loadPreview(at: base, scenario: scenario, language: lang)
+    return model
+  }
+
+  static func check(_ success: Bool, _ label: String) {
+    if !success {
+      fputs("FAIL \(label)\n", stderr)
+      exit(1)
+    }
+    print("PASS \(label)")
+  }
+
+  static func exerciseModel() {
+    let m = fixture()
+    check(m.codexMeters.count == 1 && m.geminiMeters.count == 2, "independent windows")
+    check(m.menuBarText.contains("62%") && m.menuBarText.contains("8.6%"), "salient window")
+    let text = m.handoffText(at: base)
+    check(
+      text.contains("SGT") && text.contains("16.0") && !text.contains("preview")
+        && !text.contains("rateLimit") && !text.contains("12_485"), "sanitized handoff")
+    m.setMenuStyle(.monitor)
+    check(m.menuBarText.contains("/h") && m.menuBarText.contains("16.0"), "monitor style")
+    m.setMenuStyle(.minimal)
+    check(m.menuBarText == "62%", "minimal style")
+    m.setDisplayLanguage(.english)
+    check(
+      m.displayLanguage == .english && m.handoffText(at: base).contains("Local observation"),
+      "English handoff")
+    m.setClock(.local)
+    check(m.handoffText(at: base).contains("Local"), "system clock selectable")
+    let recovery = m.snapshot!
+    m.failCodex(CocoaError(.fileReadUnknown))
+    check(
+      m.cards == nil && m.codexMeters.first?.current(at: base) == nil
+        && m.geminiMeters.first?.current(at: base) == 8.6,
+      "Codex fails alone and card count becomes unknown")
+    m.previewNow = base.addingTimeInterval(1)
+    m.receiveCodex(recovery, at: base)
+    check(m.codexMeters.first?.current(at: m.now) == 62 && m.cards?.count == 2, "Codex recovered")
+    m.receiveGemini(nil)
+    check(
+      m.geminiMeters.first?.current(at: m.now) == nil
+        && m.codexMeters.first?.current(at: m.now) == 62,
+      "Gemini fails alone")
+    let source = GeminiSource(name: "Gemini Mac", generation: "new-fixture", usesCLI: false)
+    let result = GeminiObservation(
+      source: source,
+      quota: GeminiQuotaSnapshot(
+        weekly: nil,
+        fiveHour: GeminiQuotaWindow(remainingPercent: 17, resetsAt: base.addingTimeInterval(5000)),
+        fetchedAt: m.now))
+    m.receiveGemini(result)
+    check(
+      m.geminiMeters.first?.state(at: m.now) == .unavailable
+        && m.geminiMeters.last?.current(at: m.now) == 17,
+      "partial response does not reuse another client's weekly reading")
+    m.startPlan(
+      meter: m.geminiMeters.last!, target: m.now.addingTimeInterval(2000), reserve: 5,
+      mode: .reserve)
+    check(m.ledger.plan?.key.service == "Gemini", "Gemini plan")
+    m.resetGeminiSession()
+    check(
+      m.ledger.plan == nil && m.geminiQuota == nil && !m.codexMeters.isEmpty,
+      "session reset isolation")
+    let data = fixture("reset")
+    check(
+      data.codexMeters.first?.state(at: base) == .pendingReset
+        && data.geminiMeters.last?.state(at: base) == .pendingReset
+        && data.geminiMeters.first?.state(at: base) == .current, "per-window reset")
+    let partial = fixture("partial")
+    check(partial.menuBarText.contains("8.6%·"), "partial menu indicator")
+    let none = fixture("offline")
+    check(
+      !none.menuBarText.contains("%") && !none.handoffText(at: base).contains("%"),
+      "no stale summary percentages")
+    let plan = fixture("budget")
+    let p = plan.ledger.planReport(at: base)?.plan
+    check(
+      p?.budgetRemainingPercent == 47 && p?.projectedRemaining?.upperBound == 0
+        && p?.risk == .pacingTooFast && p?.consumedPercent == 10, "budget readback")
+    plan.failCodex(CocoaError(.fileReadUnknown))
+    check(
+      plan.ledger.planReport(at: base)?.plan?.status == .unavailable
+        && plan.ledger.planReport(at: base)?.plan?.projectedRemaining == nil,
+      "loss suspends plan estimates")
+    check(
+      ProviderPolicy.delay(failures: 0, resets: [base], normal: 60, now: base) == 15
+        && ProviderPolicy.delay(failures: 1, resets: [], normal: 60, now: base) == 15
+        && ProviderPolicy.delay(failures: 3, resets: [], normal: 105, now: base) == 90,
+      "bounded retries")
+    check(!FileManager.default.fileExists(atPath: dir.path), "fixture wrote no production data")
+  }
+
+  static func exerciseControls() {
+    let model = fixture()
+    let root = UsageMenuView(
+      viewModel: model, badgeIntegrationModel: BadgeIntegrationViewModel(),
+      language: Binding(get: { model.displayLanguage }, set: { model.setDisplayLanguage($0) })
+    )
+    .fixedSize(horizontal: false, vertical: true)
+    let view = NSHostingView(rootView: root)
+    let window = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 372, height: 512),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    window.collectionBehavior = [.ignoresCycle, .transient]
+    window.contentView = view
+    window.setFrameOrigin(NSPoint(x: -8000, y: -8000))
+    window.orderBack(nil)
+    window.isReleasedWhenClosed = false
+    func tick() {
+      RunLoop.current.run(until: Date().addingTimeInterval(0.045))
+      window.setContentSize(view.fittingSize)
+      view.layoutSubtreeIfNeeded()
+      view.displayIfNeeded()
+      RunLoop.current.run(until: Date().addingTimeInterval(0.025))
+    }
+    func click(_ id: String, x: CGFloat, top: CGFloat) {
+      let location = NSPoint(x: x, y: view.bounds.height - top)
+      let number = window.windowNumber
+      let t = ProcessInfo.processInfo.systemUptime
+      func event(_ kind: NSEvent.EventType) -> NSEvent {
+        NSEvent.mouseEvent(
+          with: kind, location: location, modifierFlags: [], timestamp: t,
+          windowNumber: number, context: nil, eventNumber: 1,
+          clickCount: 1, pressure: 1)!
+      }
+      guard let hit = view.hitTest(location) else {
+        check(false, "hit test " + id)
+        return
+      }
+      print("TEST", id, view.bounds.height, location, String(describing: type(of: hit)))
+      let up = event(.leftMouseUp)
+      NSApp.postEvent(up, atStart: true)
+      window.sendEvent(event(.leftMouseDown))
+      if let waiting = NSApp.nextEvent(
+        matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true)
+      {
+        window.sendEvent(waiting)
+      }
+      tick()
+    }
+    func press(_ id: String) {
+      let height = view.bounds.height
+      switch id {
+      case "page-trends": click(id, x: 186, top: 64)
+      case "page-budget": click(id, x: 300, top: 64)
+      case "page-overview": click(id, x: 71, top: 64)
+      case "start-plan": click(id, x: 186, top: height - 118)
+      case "stop-plan": click(id, x: 319, top: height - 105)
+      case "confirm-stop": click(id, x: 319, top: height - 105)
+      case "show-radar": click(id, x: 300, top: height - 61)
+      case "radar-enabled": click(id, x: 327, top: 156)
+      case "show-settings": click(id, x: 346, top: 25)
+      case "show-alerts": click(id, x: 316, top: 25)
+      case "notify": click(id, x: 327, top: 70)
+      default: check(false, "invalid fixture ID")
+      }
+    }
+
+    tick()
+    check(window.alphaValue == 0 && !window.isKeyWindow, "hidden hosted menu")
+    let height = view.fittingSize.height
+    press("page-trends")
+    check(model.page == .trends && view.fittingSize.height != height, "switch, relayout and resize")
+    press("page-budget")
+    check(model.ledger.plan == nil, "no plan before confirmation")
+    press("start-plan")
+    check(
+      model.ledger.plan?.reservePercent == 10
+        && model.ledger.plan?.targetAt == base.addingTimeInterval(10800),
+      "button creates Singapore time plan")
+    press("stop-plan")
+    check(model.ledger.plan != nil, "first stop requires confirmation")
+    press("confirm-stop")
+    check(model.ledger.plan == nil, "confirmed stop clears plan")
+    press("page-overview")
+    press("show-radar")
+    check(model.page == .radar, "radar displayed")
+    press("radar-enabled")
+    check(!model.radarEnabled, "disable radar")
+    press("show-settings")
+    check(model.page == .preferences, "open preferences")
+    press("show-alerts")
+    press("notify")
+    check(model.notificationsEnabled, "notification opt-in with mock permission")
+    press("notify")
+    check(!model.notificationsEnabled, "opt out")
+    check(window.alphaValue == 0 && !window.isKeyWindow, "never shown or activated")
+    window.orderOut(nil)
+    window.contentView = nil
+  }
+
+  @MainActor final class Scripts {
+    var codex = 0
+    var gemini = 0
+    var identity = "A"
+    var failCodex = false
+    var failGemini = false
+    var blockCodex = true
+    var blockGemini = false
+    var time = base
+    var sources: QuotaSources {
+      QuotaSources(
+        readCodex: {
+          self.codex += 1
+          let identity = self.identity
+          let time = self.time
+          while self.blockCodex { try await Task.sleep(nanoseconds: 2_000_000) }
+          if self.failCodex { throw CocoaError(.fileReadUnknown) }
+          return UsageSnapshot(
+            usedPercent: identity == "A" ? 21 : 50, windowDurationMinutes: 10080,
+            resetsAt: base.addingTimeInterval(5000), planType: "pro", limitName: "codex",
+            reachedLimitType: nil, accountFingerprint: identity,
+            rateLimitsJSON: "{}", observedAt: time)
+        },
+        readGemini: {
+          self.gemini += 1
+          while self.blockGemini && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+          }
+          if self.failGemini { return nil }
+          return GeminiObservation(
+            source: GeminiSource(name: "Fixture", generation: "A", usesCLI: false),
+            quota: GeminiQuotaSnapshot(
+              weekly: GeminiQuotaWindow(
+                remainingPercent: 32, resetsAt: base.addingTimeInterval(3000)),
+              fiveHour: nil, fetchedAt: self.time))
+        }, fingerprint: { self.identity })
+    }
+  }
+
+  static func exerciseRefresh() async {
+    let scripts = Scripts()
+    let m = UsageViewModel(
+      sharedUsageStore: SharedUsageStore(directoryURL: dir),
+      sharedWidgetPreferencesStore: SharedWidgetPreferencesStore(directoryURL: dir),
+      localUsageServer: LocalUsageSnapshotServer(ports: []),
+      displayLanguage: language,
+      languageDefaults: UserDefaults(suiteName: "com.example.refresh-\\(UUID())")!,
+      ledgerURL: dir.appendingPathComponent("history"), fixture: true, sources: scripts.sources)
+    m.previewNow = base
+    func until(_ condition: () -> Bool) async {
+      for _ in 0..<300 {
+        if condition() { return }
+        try? await Task.sleep(nanoseconds: 3_000_000)
+      }
+      check(false, "fixture condition timed out")
+    }
+    let job = Task { await m.refresh() }
+    await until { m.isRefreshing && m.geminiQuota != nil }
+    check(
+      m.geminiMeters.first?.current(at: base) == 32 && m.codexMeters.isEmpty,
+      "Gemini publishes while Codex is stalled")
+    m.setDisplayLanguage(.english)
+    for _ in 0..<12 { Task { await m.refreshCodex() } }
+    try? await Task.sleep(nanoseconds: 30_000_000)
+    check(scripts.codex == 1, "12 overlapping refreshes use one Codex request")
+    scripts.blockCodex = false
+    await job.value
+    check(
+      m.displayLanguage == .english && m.lastUpdated == base,
+      "queued language and original receipt time")
+    m.startPlan(
+      meter: m.codexMeters[0], target: base.addingTimeInterval(2700), reserve: 5, mode: .reserve)
+    check(m.ledger.plan != nil, "verified fixture plan active")
+    scripts.time = base.addingTimeInterval(60)
+    m.previewNow = scripts.time
+    scripts.blockCodex = true
+    scripts.blockGemini = true
+    let switching = Task { await m.refresh() }
+    await until { m.isGeminiRefreshing && scripts.codex == 2 && scripts.gemini == 2 }
+    for _ in 0..<6 { await m.refreshIfStale(maxAge: 0) }
+    try? await Task.sleep(nanoseconds: 20_000_000)
+    check(
+      scripts.codex == 2 && scripts.gemini == 2,
+      "network recovery and wake coalesce in-flight requests")
+    scripts.identity = "B"
+    scripts.blockCodex = false
+    await until { !m.isRefreshing }
+    check(
+      m.snapshot == nil && m.ledger.plan == nil && m.isGeminiRefreshing,
+      "in-flight account switch invalidates old reading and plan")
+    scripts.blockGemini = false
+    await switching.value
+    scripts.time = base.addingTimeInterval(62)
+    m.previewNow = scripts.time
+    scripts.failGemini = true
+    await m.refresh()
+    check(
+      m.codexMeters.first?.current(at: m.now) == 50
+        && m.geminiMeters.first?.current(at: m.now) == nil,
+      "new account recovers independently")
+    scripts.time = base.addingTimeInterval(240)
+    m.previewNow = scripts.time
+    check(
+      m.codexMeters.first?.current(at: m.now) == nil, "wake after sleep never shows old percentage")
+    scripts.failGemini = false
+    scripts.failCodex = true
+    await m.refreshIfStale()
+    await until { m.lastUpdated != nil && m.errorMessage != nil && !m.geminiQuotaIsStale }
+    check(
+      m.geminiMeters.first?.current(at: m.now) == 32 && m.isShowingCachedQuota,
+      "network loss leaves Gemini online")
+    scripts.time = base.addingTimeInterval(243)
+    m.previewNow = scripts.time
+    scripts.failCodex = false
+    await m.refreshIfStale(maxAge: 0)
+    await until { m.lastUpdated == scripts.time && !m.isGeminiRefreshing }
+    check(
+      !m.isShowingCachedQuota && m.codexMeters.first?.current(at: m.now) == 50,
+      "both restored after reconnect")
+    scripts.blockGemini = true
+    scripts.blockCodex = true
+    let lastJob = Task { await m.refresh() }
+    await until { m.isRefreshing && m.isGeminiRefreshing }
+    let prior = m.lastUpdated
+    m.shutdown()
+    await lastJob.value
+    check(
+      m.lastUpdated == prior && !m.isRefreshing && !m.isGeminiRefreshing,
+      "shutdown cancels both active readers")
+  }
+
+  private struct TestWidget: View {
+    let entry: UsageTimelineEntry
+    let large: Bool
+    var body: some View {
+      UsageWidgetView(entry: entry, previewLarge: large)
+    }
+  }
+
+  static func exerciseWidget() throws {
+    let reset = base.addingTimeInterval(42)
+    let snapshot = SharedUsageSnapshot(
+      usedPercent: 38, resetsAt: base.addingTimeInterval(260000), planType: "pro",
+      limitName: "codex",
+      updatedAt: base.addingTimeInterval(-12), windowDurationMinutes: 10080,
+      additionalWindows: [
+        SharedUsageWindow(
+          id: "q", label: nil, usedPercent: 21, windowDurationMinutes: 300, resetsAt: reset)
+      ],
+      dailyTokenUsage: [420000, 760000, 510000, 1_240_000, 930000, 1_520_000, 680000].enumerated()
+        .map {
+          SharedDailyTokenUsage(
+            startDate: String(format: "2027-01-%02d", $0.offset + 7), tokens: Int64($0.element))
+        }, lifetimeTokens: 12_485_920)
+    let gemini = GeminiQuotaSnapshot(
+      weekly: .init(remainingPercent: 8.6, resetsAt: base.addingTimeInterval(84600)),
+      fiveHour: .init(remainingPercent: 86, resetsAt: base.addingTimeInterval(13360)),
+      fetchedAt: base.addingTimeInterval(-16))
+    let entry = UsageTimelineEntry(
+      date: base, snapshot: snapshot, gemini: gemini,
+      languageCode: "zh-Hans", clock: .singapore)
+    let entries = entry.entries()
+    check(
+      entries.count == 7 && entries[1].date == reset
+        && entries[2].date == base.addingTimeInterval(134)
+        && entries[3].date == base.addingTimeInterval(138),
+      "WidgetKit timeline includes reset and both independent freshness boundaries")
+    let views = [entry, entries[1], entries[2], entries[3]]
+    let counts = views.map { value in
+      (QuotaMeter.codex(value.snapshot) + QuotaMeter.gemini(value.gemini))
+        .filter { $0.current(at: value.date) != nil }.count
+    }
+    check(counts == [4, 3, 1, 0], "widget expires individual windows without a new live reading")
+    let cases: [(String, UsageTimelineEntry, Bool, Bool)] = [
+      ("widget-large", entry, true, false),
+      ("widget-medium", entry, false, false),
+      ("widget-reset", entries[1], false, true),
+      ("widget-expired", entries[3], false, false),
+      (
+        "widget-gemini",
+        UsageTimelineEntry(
+          date: base, snapshot: nil, gemini: gemini, languageCode: "en", clock: .singapore), false,
+        true
+      ),
+    ]
+    for (id, value, large, dark) in cases {
+      let frame = TestWidget(entry: value, large: large)
+        .padding(14)
+        .frame(width: 329, height: large ? 345 : 155)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .environment(\.locale, AppLanguage.resolve(value.languageCode).locale)
+        .environment(\.colorScheme, dark ? .dark : .light)
+      let path = output.appendingPathComponent(id + ".png")
+      try DocumentationSnapshot.capture(frame, dark: dark).write(to: path)
+      check((try Data(contentsOf: path)).count > 4000, "native rendering " + id)
+    }
+  }
+
+  static func main() {
+    guard ProcessInfo.processInfo.environment["MONITOR_TEST_OUTPUT"] != nil else {
+      print("Missing isolated test output directory")
+      exit(1)
+    }
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.prohibited)
+    NSApp.finishLaunching()
+    alarm(12)
+    exerciseModel()
+    exerciseControls()
+    do { try exerciseWidget() } catch {
+      fputs("FAIL native capture \(error)\n", stderr)
+      exit(1)
+    }
+    Task {
+      await exerciseRefresh()
+      print("PASS native checks complete")
+      exit(0)
+    }
+    RunLoop.main.run()
+  }
+}

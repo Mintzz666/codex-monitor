@@ -1,5 +1,5 @@
 function installThreadTokens() {
-  const VERSION = 14;
+  const VERSION = 15;
   const KEY = '__codexThreadTokens';
   const ROW = '[data-app-action-sidebar-thread-row]';
   const TITLE = '[data-thread-title]';
@@ -21,6 +21,10 @@ function installThreadTokens() {
   let pointer = null;
   let requestedIds = [];
   const badges = new Map();
+  // Session-only marks never leave this renderer. Do not infer task state
+  // from token activity or persist private thread identifiers.
+  const following = new Set();
+  let increments = new Map();
   const projectPalette = [
     ['red', '#cf4b43', '#ff5f57'], ['orange', '#b76c10', '#ff9f0a'], ['yellow', '#92700b', '#ffd60a'],
     ['green', '#268347', '#30d158'], ['blue', '#2674bf', '#0a84ff'], ['purple', '#9950c0', '#bf5af2'], ['gray', '#717980', '#98989d']
@@ -35,6 +39,10 @@ function installThreadTokens() {
       box-sizing: border-box; border-radius: 3px; border: 0; background: var(--token-0);
       cursor: inherit; user-select: none; -webkit-app-region: no-drag; }
     [${MARK}]::before { content: ''; position: absolute; inset: -6px; }
+    [${MARK}][data-following]::after {
+      content: ''; position: absolute; top: -3px; right: -3px; width: 5px; height: 5px;
+      border: 1px solid Canvas; border-radius: 50%; background: #f09614;
+    }
     html.dark [${MARK}], html[data-theme="dark"] [${MARK}] {
       --token-0: #282828; --token-1: #1d293e; --token-2: #223b60; --token-3: #27528c; --token-4: #2d70ca; }
     @media (prefers-color-scheme: dark) {
@@ -49,7 +57,7 @@ function installThreadTokens() {
     [${MARK}][data-level="2"] { background: var(--token-2); }
     [${MARK}][data-level="3"] { background: var(--token-3); }
     [${MARK}][data-level="4"] { background: var(--token-4); }
-    [${MARK}][data-state="unknown"], [${MARK}][data-state="stale"] {
+    [${MARK}][data-state="unlinked"], [${MARK}][data-state="unknown"], [${MARK}][data-state="stale"] {
       background: transparent; border: 1px dashed var(--token-outline, #8b959f); }
     ${projectPalette.map(([id, light, dark]) => `
       [${MARK}][data-project-color="${id}"] { --token-outline: ${light}; }
@@ -155,13 +163,15 @@ function installThreadTokens() {
   }
   function reading(row) {
     const { id } = identity(row);
-    if (!id) return { state: 'unknown', detail: '此会话暂无可读取的本地 Token 记录' };
+    if (!id) return { state: 'unlinked', detail: '未关联本机会话，不提供本地 Token 计数' };
     if (stale) return { state: 'stale', detail: 'Token 用量数据已过期，正在等待重新连接' };
     const total = snapshot.totals[id];
     if (!received) return { state: 'unknown', detail: '正在读取会话累计 Token' };
     if (!snapshot.ok) return { state: 'unknown', detail: '暂时无法读取本地 Token 记录，正在自动重试' };
     if (!Number.isSafeInteger(total) || total < 0) return { state: 'unknown', detail: '此会话暂无可读取的本地 Token 记录' };
-    return { level: level(total), state: 'ready', detail: `累计使用 ${formatTokens(total)} Token` };
+    const increment = increments.get(id);
+    const delta = increment ? ' · 最近一次增加 ' + formatTokens(increment) : '';
+    return { level: level(total), state: 'ready', detail: '累计使用 ' + formatTokens(total) + ' Token' + delta };
   }
   function hideTooltip() { clearTimeout(tooltipTimer); tooltipTimer = null; hovered = null; tooltip.hidden = true; }
   function positionTooltip() {
@@ -189,11 +199,17 @@ function installThreadTokens() {
       if (badge.dataset.projectColor !== projectColor) badge.dataset.projectColor = projectColor;
     } else if (badge.hasAttribute('data-project-color')) badge.removeAttribute('data-project-color');
     if (badge.dataset.state !== value.state) badge.dataset.state = value.state;
+    if (id && following.has(id)) {
+      if (!badge.hasAttribute('data-following')) badge.setAttribute('data-following', '');
+    } else if (badge.hasAttribute('data-following')) badge.removeAttribute('data-following');
     const label = value.detail.replaceAll('\n', '，');
     if (badge.getAttribute('aria-label') !== label) badge.setAttribute('aria-label', label);
-    if (badge.dataset.tooltip !== value.detail) badge.dataset.tooltip = value.detail;
+    const hint = !id ? '' : following.has(id)
+      ? '\n本窗口已关注 · ⌥ 点击取消' : '\n⌥ 点击在本窗口关注';
+    const detail = value.detail + hint;
+    if (badge.dataset.tooltip !== detail) badge.dataset.tooltip = detail;
     if (hovered === badge && !tooltip.hidden) {
-      if (tooltip.textContent !== value.detail) tooltip.textContent = value.detail;
+      if (tooltip.textContent !== detail) tooltip.textContent = detail;
       positionTooltip();
     }
   }
@@ -225,6 +241,16 @@ function installThreadTokens() {
         // Insert into the title's inline text flow; never wrap or move React content.
         badge = document.createElement('span'); badge.setAttribute(MARK, ''); badge.setAttribute('role', 'img');
         badge.setAttribute('aria-describedby', tooltip.id);
+        badge.addEventListener('click', event => {
+          if (disposed || !event.altKey || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
+          const id = identity(row).id;
+          if (!id) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (following.has(id)) following.delete(id);
+          else following.add(id);
+          repaint();
+        });
         badges.set(row, badge);
       }
       if (badge !== slot.before && (badge.parentNode !== slot.parent || badge.nextSibling !== slot.before)) {
@@ -323,12 +349,25 @@ function installThreadTokens() {
     version: VERSION, refresh,
     requestedIds() { return requestedIds; },
     update(next) {
+      const previous = snapshot;
       snapshot = { ok: next?.ok === true, checkedAt: Number.isFinite(next?.checkedAt) ? next.checkedAt : null,
         totals: next?.totals && typeof next.totals === 'object' ? next.totals : {},
         projectNames: next?.projectNames && typeof next.projectNames === 'object' ? next.projectNames : {} };
+      const changes = new Map();
+      if (previous.ok && snapshot.ok && !stale && previous.checkedAt != null && snapshot.checkedAt != null &&
+          snapshot.checkedAt >= previous.checkedAt && snapshot.checkedAt - previous.checkedAt < 30000) {
+        for (const [id, total] of Object.entries(snapshot.totals)) {
+          const before = previous.totals[id];
+          if (!Number.isSafeInteger(before) || before < 0 || !Number.isSafeInteger(total)) continue;
+          if (total > before) changes.set(id, total - before);
+          else if (total === before && increments.has(id)) changes.set(id, increments.get(id));
+        }
+      }
+      increments = changes;
       received = true; scheduleFreshness(true);
     },
     renew(checkedAt) {
+      if (stale || checkedAt < snapshot.checkedAt || checkedAt - snapshot.checkedAt >= 30000) increments.clear();
       snapshot.checkedAt = Number.isFinite(checkedAt) ? checkedAt : null;
       scheduleFreshness();
     },

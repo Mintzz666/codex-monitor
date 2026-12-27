@@ -3,394 +3,220 @@ import CodexUsageShared
 import SwiftUI
 import WidgetKit
 
-private struct UsageTimelineEntry: TimelineEntry {
+struct UsageTimelineEntry: TimelineEntry {
   let date: Date
   let snapshot: SharedUsageSnapshot?
+  let gemini: GeminiQuotaSnapshot?
   let languageCode: String?
-  let subscriptionID: String?
+  let clock: MonitorClock
 
-  init(
-    date: Date,
-    snapshot: SharedUsageSnapshot?,
-    languageCode: String? = nil,
-    subscriptionID: String? = nil
-  ) {
-    self.date = date
-    self.snapshot = snapshot
-    self.languageCode = languageCode
-    self.subscriptionID = subscriptionID
+  func entries() -> [Self] {
+    let meters = QuotaMeter.codex(snapshot) + QuotaMeter.gemini(gemini)
+    let deadlines = Set(meters.flatMap { $0.deadlines(after: date) }).sorted()
+    return [self]
+      + deadlines.map {
+        Self(date: $0, snapshot: snapshot, gemini: gemini, languageCode: languageCode, clock: clock)
+      }
   }
 }
 
 private struct TokenChartPoint: Identifiable {
   let index: Int
   let bucket: SharedDailyTokenUsage
-
-  var id: String { bucket.id }
+  var id: Int { index }
 }
 
 private struct UsageTimelineProvider: TimelineProvider {
   private let appGroupStore = SharedUsageStore()
-  private let widgetCacheStore = SharedUsageStore(
-    directoryURL: Self.widgetCacheDirectory
-  )
+  private let widgetCacheStore = SharedUsageStore(directoryURL: Self.widgetCacheDirectory)
   private let appGroupPreferencesStore = SharedWidgetPreferencesStore()
   private let widgetPreferencesCacheStore = SharedWidgetPreferencesStore(
-    directoryURL: Self.widgetCacheDirectory
-  )
+    directoryURL: Self.widgetCacheDirectory)
   private let localClient = LocalUsageSnapshotClient()
 
   func placeholder(in context: Context) -> UsageTimelineEntry {
-    UsageTimelineEntry(date: Date(), snapshot: .placeholder)
+    let now = Date()
+    return UsageTimelineEntry(
+      date: now, snapshot: .placeholder,
+      gemini: GeminiQuotaSnapshot(
+        weekly: GeminiQuotaWindow(remainingPercent: 56, resetsAt: now.addingTimeInterval(130000)),
+        fiveHour: GeminiQuotaWindow(remainingPercent: 89, resetsAt: now.addingTimeInterval(8000)),
+        fetchedAt: now), languageCode: nil, clock: .singapore)
   }
 
-  func getSnapshot(
-    in context: Context,
-    completion: @escaping (UsageTimelineEntry) -> Void
-  ) {
+  func getSnapshot(in context: Context, completion: @escaping (UsageTimelineEntry) -> Void) {
     if context.isPreview {
-      completion(UsageTimelineEntry(date: Date(), snapshot: .placeholder))
-      return
-    }
-    loadSnapshot { snapshot, languageCode, subscriptionID in
-      completion(
-        UsageTimelineEntry(
-          date: Date(),
-          snapshot: snapshot,
-          languageCode: languageCode,
-          subscriptionID: subscriptionID
-        )
-      )
+      completion(placeholder(in: context))
+    } else {
+      loadSnapshot(completion: completion)
     }
   }
 
   func getTimeline(
-    in context: Context,
-    completion: @escaping (Timeline<UsageTimelineEntry>) -> Void
+    in context: Context, completion: @escaping (Timeline<UsageTimelineEntry>) -> Void
   ) {
-    loadSnapshot { snapshot, languageCode, subscriptionID in
-      let now = Date()
-      let entry = UsageTimelineEntry(
-        date: now,
-        snapshot: snapshot,
-        languageCode: languageCode,
-        subscriptionID: subscriptionID
-      )
+    loadSnapshot { entry in
       completion(
-        Timeline(entries: [entry], policy: .after(now.addingTimeInterval(60)))
-      )
+        Timeline(entries: entry.entries(), policy: .after(entry.date.addingTimeInterval(60))))
     }
   }
 
-  private func loadSnapshot(
-    completion: @escaping (SharedUsageSnapshot?, String?, String?) -> Void
-  ) {
-    let sharedPreferences = appGroupPreferencesStore.load()
-    let sharedLanguageCode = sharedPreferences?.languageCode
-    let sharedSubscriptionID = sharedPreferences?.subscriptionID
-
-    if let snapshot = appGroupStore.load() {
-      completion(
-        snapshot,
-        sharedLanguageCode ?? snapshot.languageCode,
-        sharedSubscriptionID ?? snapshot.subscriptionID
-      )
-      return
-    }
-
+  private func loadSnapshot(completion: @escaping (UsageTimelineEntry) -> Void) {
+    // An App Group hit is not proof that a live provider still owns this account.
+    // A reachable bridge is authoritative even when one or both quotas are absent.
+    let shared = appGroupPreferencesStore.load()
     localClient.loadPayload { payload in
-      let snapshot = widgetCacheStore.widgetSnapshot(after: payload)
-      let cachedPreferences = widgetPreferencesCacheStore.load()
-      let languageCode =
-        payload?.languageCode
-        ?? sharedLanguageCode
-        ?? cachedPreferences?.languageCode
-        ?? snapshot?.languageCode
-      let subscriptionID =
-        sharedSubscriptionID
-        ?? snapshot?.subscriptionID
-        ?? cachedPreferences?.subscriptionID
-
-      if let languageCode {
-        let preferences = SharedWidgetPreferences(
-          languageCode: languageCode, subscriptionID: subscriptionID)
-        if preferences != cachedPreferences { try? widgetPreferencesCacheStore.save(preferences) }
+      let cached = widgetPreferencesCacheStore.load()
+      let snapshot: SharedUsageSnapshot?
+      if let payload {
+        snapshot = widgetCacheStore.widgetSnapshot(after: payload)
+      } else {
+        snapshot =
+          appGroupStore.load()?.withoutQuotaMetadata(cached: true)
+          ?? widgetCacheStore.widgetSnapshot(after: nil)
       }
-
-      completion(snapshot, languageCode, subscriptionID)
+      let language =
+        payload?.languageCode ?? shared?.languageCode ?? cached?.languageCode
+        ?? snapshot?.languageCode
+      let clock =
+        payload.map { $0.usesLocalTime ? MonitorClock.local : .singapore }
+        ?? shared?.clock ?? cached?.clock ?? .singapore
+      if let language {
+        let preferences = SharedWidgetPreferences(languageCode: language, clock: clock)
+        if preferences != cached { try? widgetPreferencesCacheStore.save(preferences) }
+      }
+      completion(
+        UsageTimelineEntry(
+          date: Date(), snapshot: snapshot, gemini: payload?.geminiQuota,
+          languageCode: language, clock: clock))
     }
   }
 
   private static let widgetCacheDirectory =
-    FileManager.default.urls(
-      for: .applicationSupportDirectory,
-      in: .userDomainMask
-    )[0]
-    .appendingPathComponent(
-      "CodexUsageWidget",
-      isDirectory: true
-    )
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("CodexUsageWidget", isDirectory: true)
 }
 
-private struct UsageWidgetView: View {
+struct UsageWidgetView: View {
   @Environment(\.widgetFamily) private var family
-
+  @Environment(\.colorScheme) private var colorScheme
   let entry: UsageTimelineEntry
+  #if MONITOR_NATIVE_TEST
+    var previewLarge: Bool? = nil
+  #endif
 
   private var language: AppLanguage {
-    AppLanguage.resolve(
-      entry.languageCode ?? entry.snapshot?.languageCode
-    )
+    AppLanguage.resolve(entry.languageCode ?? entry.snapshot?.languageCode)
   }
 
   var body: some View {
-    Group {
-      if let snapshot = entry.snapshot {
-        switch family {
-        case .systemLarge:
-          largeContent(snapshot)
-        case .systemMedium:
-          mediumContent(snapshot)
-        default:
-          mediumContent(snapshot)
-        }
-      } else {
-        emptyContent
-      }
-    }
-    .modifier(WidgetBackgroundModifier())
-    .environment(\.locale, language.locale)
-    .accessibilityElement(children: .combine)
+    #if MONITOR_NATIVE_TEST
+      contents(large: previewLarge ?? (family == .systemLarge))
+    #else
+      contents(large: family == .systemLarge)
+        .modifier(WidgetBackgroundModifier())
+        .environment(\.locale, language.locale)
+        .accessibilityElement(children: .combine)
+    #endif
   }
 
-  private func mediumContent(
-    _ snapshot: SharedUsageSnapshot
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 9) {
-      header(snapshot)
-
-      HStack(alignment: .lastTextBaseline) {
-        VStack(alignment: .leading, spacing: 1) {
-          Text(language.text(.remainingQuota))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-          Text(percentText(snapshot.remainingPercent))
-            .font(.system(size: 30, weight: .bold, design: .rounded))
-            .monospacedDigit()
-        }
-        Spacer()
-        Text(planDisplayName(snapshot))
-          .font(.caption.weight(.semibold))
-          .padding(.horizontal, 8)
-          .padding(.vertical, 4)
-          .background(
-            Color.accentColor.opacity(0.12),
-            in: Capsule()
-          )
-      }
-
-      quotaBar(snapshot)
-
-      HStack(spacing: 8) {
-        metricPill(
-          language.text(.weeklyUsed),
-          percentText(snapshot.usedPercent)
-        )
-        metricPill(
-          language.text(.resetTime),
-          language.resetDisplayText(snapshot.resetsAt)
-        )
-      }
-    }
-    .padding(14)
-  }
-
-  private func largeContent(
-    _ snapshot: SharedUsageSnapshot
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      header(snapshot)
-
-      VStack(alignment: .leading, spacing: 7) {
-        HStack(alignment: .lastTextBaseline) {
-          VStack(alignment: .leading, spacing: 2) {
-            Text(language.text(.remainingQuota))
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(.secondary)
-            Text(percentText(snapshot.remainingPercent))
-              .font(.system(size: 32, weight: .bold, design: .rounded))
-              .monospacedDigit()
-          }
-          Spacer()
-          VStack(alignment: .trailing, spacing: 3) {
-            Text(planDisplayName(snapshot))
-              .font(.caption.weight(.bold))
-            Text(language.resetDisplayText(snapshot.resetsAt))
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-          }
-        }
-
-        quotaBar(snapshot)
-
-        HStack {
-          Text(
-            "\(language.text(.weeklyUsed)) "
-              + percentText(snapshot.usedPercent)
-          )
-          Spacer()
-          if let lifetimeTokens = snapshot.lifetimeTokens {
-            Text(
-              (language == .simplifiedChinese ? "累计 " : "Lifetime ")
-                + tokenText(lifetimeTokens)
-            )
-          }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-      }
-
-      .padding(10)
-      .background(
-        Color.accentColor.opacity(0.08),
-        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-      )
-
-      VStack(alignment: .leading, spacing: 6) {
-        HStack {
-          Text(language == .simplifiedChinese ? "最近 7 天 Token" : "Tokens · last 7 days")
-            .font(.subheadline.weight(.semibold))
-          Spacer()
-          Text(latestDailyTokenText(snapshot))
-            .font(.caption.weight(.semibold))
-            .monospacedDigit()
-        }
-
-        tokenChart(snapshot)
-          .frame(height: 74)
-      }
-      .padding(10)
-      .background(
-        .primary.opacity(0.04),
-        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-      )
-
+  func contents(large: Bool) -> some View {
+    let l = language
+    return VStack(alignment: .leading, spacing: large ? 10 : 5) {
       HStack {
-        resetText(snapshot)
+        Text("Codex Monitor").font(.system(size: 13, weight: .semibold))
         Spacer()
-        Text(updatedText(snapshot))
-          .font(.caption2)
+        Text(l.choose("剩余 · 重置  ", "Left · Reset  ") + entry.clock.label(l)).font(.system(size: 10))
           .foregroundStyle(.secondary)
       }
-    }
-    .padding(6)
-  }
-
-  private var emptyContent: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Label("CODEX MONITOR", systemImage: "chart.bar.fill")
-        .font(.headline)
-
-      Spacer()
-
-      Text(language.widgetWaitingTitle)
-        .font(.title3.weight(.semibold))
-      Text(language.widgetWaitingBody)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .padding(16)
-  }
-
-  private func header(
-    _ snapshot: SharedUsageSnapshot
-  ) -> some View {
-    HStack(spacing: 6) {
-      ZStack {
-        RoundedRectangle(cornerRadius: 5, style: .continuous)
-          .fill(Color.accentColor.opacity(0.14))
-        Text(">_")
-          .font(.system(size: 8, weight: .black, design: .monospaced))
-          .foregroundStyle(Color.accentColor)
-      }
-      .frame(width: 22, height: 22)
-
-      Text("Codex Monitor")
-        .font(.system(size: 14, weight: .bold, design: .rounded))
-        .lineLimit(1)
-        .minimumScaleFactor(0.72)
-        .allowsTightening(true)
-      Spacer(minLength: 4)
-      if snapshot.isStale() {
-        Image(systemName: "clock.badge.exclamationmark")
-          .foregroundStyle(.orange)
-          .help(language.widgetStaleHelp)
+      if entry.snapshot == nil && entry.gemini == nil {
+        Spacer()
+        Label(l.widgetWaitingTitle, systemImage: "chart.bar").font(.headline)
+        Text(l.widgetWaitingBody).font(.caption).foregroundStyle(.secondary)
+        Spacer()
       } else {
-        Circle()
-          .fill(progressColor(snapshot.remainingPercent))
-          .frame(width: 7, height: 7)
-          .accessibilityHidden(true)
+        service(.codex, meters: QuotaMeter.codex(entry.snapshot), large: large)
+        Divider()
+        service(.gemini, meters: QuotaMeter.gemini(entry.gemini), large: large)
+        if large, let snapshot = entry.snapshot {
+          Divider()
+          HStack {
+            Text(l.choose("Codex · 近 7 天 Token", "Codex · 7-day tokens")).font(
+              .system(size: 11, weight: .semibold))
+            Spacer()
+            Text(latestDailyTokenText(snapshot)).font(.caption.weight(.medium)).monospacedDigit()
+          }
+          tokenChart(snapshot).frame(minHeight: 42)
+          HStack {
+            Text(planDisplayName(snapshot))
+            Spacer()
+            Text(l.choose("累计  ", "Lifetime  ") + (snapshot.lifetimeTokens.map(tokenText) ?? "—"))
+          }.foregroundStyle(.secondary).font(.system(size: 10))
+        }
+        Spacer(minLength: 0)
+      }
+    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }
+
+  private func service(_ provider: QuotaProvider, meters: [QuotaMeter], large: Bool) -> some View {
+    HStack(alignment: .center, spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(provider.rawValue).font(.system(size: 12, weight: .semibold))
+        if let date = meters.first?.observedAt {
+          Text(entry.clock.stamp(date, relativeTo: entry.date))
+            .font(.system(size: 9).monospacedDigit()).foregroundStyle(.secondary)
+            .lineLimit(1).minimumScaleFactor(0.75)
+        }
+      }.frame(width: 55, alignment: .leading)
+      if meters.isEmpty {
+        Text(QuotaState.unavailable.label(language)).font(.caption).foregroundStyle(.secondary)
+        Spacer()
+      } else {
+        VStack(spacing: large ? 7 : 3) {
+          ForEach(meters.prefix(2)) { meter in
+            row(meter, large: large)
+          }
+        }
+      }
+    }.frame(minHeight: large ? 34 : 27)
+  }
+
+  private func row(_ meter: QuotaMeter, large: Bool) -> some View {
+    let value = meter.current(at: entry.date)
+    let state = meter.state(at: entry.date)
+    let dark = colorScheme == .dark
+    let codex =
+      dark ? Color(red: 0.33, green: 0.85, blue: 0.72) : Color(red: 0.025, green: 0.465, blue: 0.39)
+    let gemini =
+      dark ? Color(red: 0.66, green: 0.70, blue: 1) : Color(red: 0.32, green: 0.35, blue: 0.79)
+    let accent: Color = (value ?? 101) <= 10 ? .red : (meter.provider == .codex ? codex : gemini)
+    return HStack(spacing: 5) {
+      Text(meter.label(language)).frame(width: 47, alignment: .leading)
+      if let value {
+        if large {
+          GeometryReader { geometry in
+            Capsule().fill(accent.opacity(0.13))
+              .overlay(alignment: .leading) {
+                Capsule().fill(accent).frame(
+                  width: value == 0 ? 0 : max(2, geometry.size.width * value / 100))
+              }
+          }.frame(minWidth: 18, maxWidth: .infinity, minHeight: 5, maxHeight: 5)
+        }
+        Text(QuotaFormat.percent(value))
+          .font(.system(size: large ? 16 : 14, weight: .semibold, design: .rounded))
+          .foregroundStyle(value <= 10 ? Color.red : accent)
+          .frame(minWidth: 44, alignment: .trailing)
+        if !large { Spacer(minLength: 0) }
+        Text(meter.resetsAt.map { entry.clock.stamp($0, relativeTo: entry.date) } ?? "—")
+          .foregroundStyle(.secondary).frame(width: 71, alignment: .trailing)
+      } else {
+        Spacer(minLength: 0)
+        Text(state.label(language)).foregroundStyle(
+          state == .unavailable ? Color.secondary : .orange)
       }
     }
+    .font(.system(size: 11).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.75)
   }
-
-  private func quotaBar(
-    _ snapshot: SharedUsageSnapshot
-  ) -> some View {
-    GeometryReader { geometry in
-      ZStack(alignment: .leading) {
-        Capsule()
-          .fill(.secondary.opacity(0.15))
-        Capsule()
-          .fill(
-            LinearGradient(
-              colors: [
-                progressColor(snapshot.remainingPercent).opacity(0.7),
-                progressColor(snapshot.remainingPercent),
-              ],
-              startPoint: .leading,
-              endPoint: .trailing
-            )
-          )
-          .frame(
-            width: geometry.size.width
-              * min(1, max(0, snapshot.remainingPercent / 100))
-          )
-          .shadow(
-            color: progressColor(snapshot.remainingPercent).opacity(0.25),
-            radius: 3,
-            y: 1
-          )
-      }
-    }
-    .frame(height: family == .systemLarge ? 11 : 10)
-    .accessibilityLabel(language.text(.remainingQuota))
-    .accessibilityValue(percentText(snapshot.remainingPercent))
-  }
-
-  private func metricPill(_ title: String, _ value: String) -> some View {
-    HStack(spacing: 4) {
-      Text(title)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-      Spacer(minLength: 3)
-      Text(value)
-        .fontWeight(.semibold)
-        .monospacedDigit()
-        .lineLimit(1)
-        .minimumScaleFactor(0.72)
-    }
-    .font(.caption2)
-    .padding(.horizontal, 8)
-    .padding(.vertical, 6)
-    .frame(maxWidth: .infinity)
-    .background(
-      .primary.opacity(0.045),
-      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-    )
-  }
-
   private func planDisplayName(_ snapshot: SharedUsageSnapshot) -> String {
     guard let planType = snapshot.planType, !planType.isEmpty else {
       return "Codex"
@@ -399,55 +225,6 @@ private struct UsageWidgetView: View {
       return "Pro"
     }
     return planType.prefix(1).uppercased() + planType.dropFirst()
-  }
-
-  private func resetText(
-    _ snapshot: SharedUsageSnapshot
-  ) -> some View {
-    HStack(spacing: 5) {
-      Image(systemName: "arrow.clockwise")
-      Text(language.widgetResetText(snapshot.resetsAt))
-    }
-    .font(.caption2)
-    .foregroundStyle(.secondary)
-  }
-
-  private func compactRow(
-    _ title: String,
-    _ value: String
-  ) -> some View {
-    HStack(spacing: 4) {
-      Text(title)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-      Spacer(minLength: 4)
-      Text(value)
-        .font(.caption.weight(.semibold))
-        .monospacedDigit()
-    }
-  }
-
-  private func progressColor(_ remainingPercent: Double) -> Color {
-    if remainingPercent <= 10 {
-      return .red
-    }
-    if remainingPercent <= 25 {
-      return .orange
-    }
-    return .green
-  }
-
-  private func percentText(_ value: Double) -> String {
-    "\(Int(value.rounded()))%"
-  }
-
-  private func updatedText(
-    _ snapshot: SharedUsageSnapshot
-  ) -> String {
-    language.widgetUpdatedText(
-      snapshot.updatedAt,
-      isStale: snapshot.isStale()
-    )
   }
 
   private func tokenChart(_ snapshot: SharedUsageSnapshot) -> some View {
@@ -491,22 +268,23 @@ private struct UsageWidgetView: View {
           .foregroundStyle(Color.accentColor)
           .symbolSize(18)
         }
+        .chartXScale(domain: -0.38...(Double(buckets.count) - 0.62))
         .chartYScale(domain: 0...(maximum * 1.15))
         .chartYAxis {
           AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
             AxisGridLine()
               .foregroundStyle(.secondary.opacity(0.12))
             AxisValueLabel {
-              if let number = value.as(Double.self) {
-                Text(tokenText(Int64(number.rounded())))
+              if let number = value.as(Double.self), let ticks = Int64(exactly: number.rounded()) {
+                Text(tokenText(ticks))
                   .font(.system(size: 7))
               }
             }
           }
         }
         .chartXAxis {
-          AxisMarks(values: Array(buckets.indices)) { value in
-            AxisValueLabel {
+          AxisMarks(preset: .aligned, position: .bottom, values: Array(buckets.indices)) { value in
+            AxisValueLabel(centered: false, anchor: .top, collisionResolution: .disabled) {
               if let index = value.as(Int.self), buckets.indices.contains(index) {
                 Text(shortDate(buckets[index].startDate))
                   .font(.system(size: 8))
@@ -544,19 +322,7 @@ private struct UsageWidgetView: View {
     return "\(pieces[1])/\(pieces[2])"
   }
 
-  private func windowDisplayName(_ window: SharedUsageWindow) -> String {
-    if let label = window.label, !label.isEmpty, label.lowercased() != "codex" {
-      return label
-    }
-    let minutes = window.windowDurationMinutes
-    if minutes % 60 == 0 {
-      let hours = minutes / 60
-      return language == .simplifiedChinese ? "\(hours) 小时窗口" : "\(hours)-hour window"
-    }
-    return language == .simplifiedChinese ? "其他窗口" : "Other window"
-  }
 }
-
 private struct WidgetBackgroundModifier: ViewModifier {
   @ViewBuilder
   func body(content: Content) -> some View {
@@ -615,9 +381,11 @@ struct CodexUsageWidget: Widget {
   }
 }
 
-@main
-struct CodexUsageWidgetBundle: WidgetBundle {
-  var body: some Widget {
-    CodexUsageWidget()
+#if !MONITOR_NATIVE_TEST
+  @main
+  struct CodexUsageWidgetBundle: WidgetBundle {
+    var body: some Widget {
+      CodexUsageWidget()
+    }
   }
-}
+#endif

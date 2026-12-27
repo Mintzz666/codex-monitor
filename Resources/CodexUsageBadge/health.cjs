@@ -10,7 +10,7 @@ const agent = require('./agent.cjs');
 const SUPPORT = path.join(os.homedir(), 'Library/Application Support/CodexUsageBadge');
 const CHATGPT_APP = process.env.CODEX_BADGE_APP || '/Applications/ChatGPT.app';
 process.env.CODEX_BADGE_APP = CHATGPT_APP;
-const EXPECTED_BADGE_SHA256 = 'db8d79ed9dcfb79952540abba7ca85e833f559d4fb2a7a7bf3bddbebaf77fd3d';
+const EXPECTED_BADGE_SHA256 = '78675a79cfa1b756b7309f7bace262769f7a50c5f62742d0a5a4fb0d2582db96';
 const { badge: UI_BADGE_VERSION, projectColors: PROJECT_COLORS_VERSION, threadTokens: THREAD_TOKENS_VERSION } = agent.UI_VERSIONS;
 
 function sha256(file) {

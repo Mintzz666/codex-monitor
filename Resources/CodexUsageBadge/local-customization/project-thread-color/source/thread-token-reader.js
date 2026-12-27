@@ -98,7 +98,9 @@ async function refreshThreadTokens(injector, reader) {
     try {
       const result = await session.evaluate('window.__codexThreadTokens?.requestedIds() ?? []');
       const ids = result?.result?.value;
-      return Array.isArray(ids) ? { session, ids } : null;
+      // A sidebar reorder changes presentation only. Key each renderer by
+      // the set of local rows, not by their transient position on screen.
+      return Array.isArray(ids) ? { session, ids: [...new Set(ids)].sort() } : null;
     } catch { return null; }
   }));
   const active = requests.filter(Boolean);

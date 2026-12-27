@@ -4,693 +4,319 @@ import CodexUsageShared
 import SwiftUI
 
 struct UsageMenuView: View {
-  static let width: CGFloat = 344
-  private static let version =
+  static let width: CGFloat = 372
+  static let releaseURL = URL(string: "https://github.com/Mintzz666/codex-monitor/releases/latest")!
+  static let version =
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-    ?? ProcessInfo.processInfo.environment["CODEX_USAGE_BAR_DOCUMENTATION_VERSION"]
+    ?? ProcessInfo.processInfo.environment["CODEX_USAGE_BAR_DOCUMENTATION_VERSION"] ?? "1.8.0"
 
   @ObservedObject var viewModel: UsageViewModel
   @ObservedObject var badgeIntegrationModel: BadgeIntegrationViewModel
   @Binding var language: AppLanguage
+  @Environment(\.colorScheme) private var scheme
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       header
-      usageSection
-      resetForecastSection
-      appearanceSection
-
-      if let errorMessage = viewModel.errorDisplayText(for: language) {
-        errorPanel(errorMessage)
+      if viewModel.page.primary {
+        segmented
       }
-
-      Divider()
-      actionsSection
+      if let notice = viewModel.notice {
+        HStack {
+          Text(notice).font(.caption).fixedSize(horizontal: false, vertical: true)
+          Spacer()
+          iconButton("xmark", language.choose("关闭", "Dismiss")) { viewModel.notice = nil }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+      }
+      switch viewModel.page {
+      case .overview: overview
+      case .trends: TrendsPane(model: viewModel)
+      case .budget: BudgetPane(model: viewModel)
+      case .preferences: preferences
+      case .alerts: alerts
+      case .radar: radar
+      }
+      footer
     }
-    .padding(14)
-    .frame(width: Self.width)
+    .padding(.horizontal, 15)
+    .padding(.vertical, 14)
+    .frame(width: Self.width, alignment: .topLeading)
     .environment(\.locale, language.locale)
-  }
-
-  @ViewBuilder
-  private var appearanceSection: some View {
-    if #available(macOS 14.0, *) {
-      SettingsAppearanceSection(model: badgeIntegrationModel, language: $language)
-    } else {
-      WindowAppearanceSection(model: badgeIntegrationModel, language: $language)
-    }
+    .environment(\.timeZone, viewModel.clock.zone)
+    .environment(\.calendar, viewModel.clock.calendar)
   }
 
   private var header: some View {
-    HStack {
-      VStack(alignment: .leading, spacing: 3) {
+    HStack(spacing: 7) {
+      if viewModel.page.primary {
         Text("Codex Monitor")
-          .font(.system(size: 16, weight: .bold, design: .rounded))
-        HStack(spacing: 6) {
-          Text(language.menuDateText(Date()))
-          if let version = Self.version {
-            Link("v\(version) ↗", destination: Self.releasesURL)
-              .buttonStyle(.plain)
-              .foregroundStyle(Color.accentColor)
-              .help(language == .simplifiedChinese ? "查看新版和发布说明" : "View releases and downloads")
-              .accessibilityLabel(
-                language == .simplifiedChinese
-                  ? "版本 \(version)，查看新版" : "Version \(version), view releases")
-          }
-        }
-        .font(.caption2)
+          .font(.system(size: 16, weight: .bold))
+          .accessibilityAddTraits(.isHeader)
+      } else {
+        iconButton("chevron.left", language.choose("返回", "Back")) { viewModel.page = .overview }
+        Text(viewModel.page.title(language)).font(.headline).accessibilityAddTraits(.isHeader)
+      }
+      Text(viewModel.clock.label(language))
+        .font(.system(size: 10, weight: .semibold))
         .foregroundStyle(.secondary)
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .background(.secondary.opacity(0.11), in: Capsule())
+      Spacer(minLength: 2)
+      if viewModel.isRefreshing || viewModel.isGeminiRefreshing {
+        ProgressView().controlSize(.small).frame(width: 23, height: 22)
+          .accessibilityLabel(language.text(.refreshing))
+      } else {
+        iconButton("arrow.clockwise", language.text(.refreshNow)) {
+          Task { await viewModel.refresh() }
+        }.keyboardShortcut("r").accessibilityIdentifier("refresh-quotas")
       }
-
-      Spacer()
-
-      HStack(spacing: 10) {
-        if viewModel.isLanguageSwitching {
-          HStack(spacing: 4) {
-            ProgressView()
-              .controlSize(.small)
-            Text(language.text(.switchingLanguage))
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-          }
-          .accessibilityElement(children: .combine)
-          .accessibilityLabel(language.text(.switchingLanguage))
-        } else if viewModel.isRefreshing {
-          ProgressView()
-            .controlSize(.small)
-            .accessibilityLabel(language.text(.refreshing))
+      iconButton(
+        viewModel.notificationsEnabled ? "bell.badge" : "bell", MonitorPage.alerts.title(language)
+      ) {
+        viewModel.page = viewModel.page == .alerts ? .overview : .alerts
+      }
+      .accessibilityIdentifier("show-alerts")
+      iconButton("gearshape", MonitorPage.preferences.title(language)) {
+        if viewModel.page == .preferences {
+          viewModel.page = .overview
+          return
         }
-
-        LanguageSwitcher(
-          language: $language,
-          pendingLanguage: viewModel.pendingDisplayLanguage,
-          isSwitching: viewModel.isLanguageSwitching,
-          switchingText: language.text(.switchingLanguage)
-        )
+        viewModel.page = .preferences
+        if !viewModel.isPreview { badgeIntegrationModel.refresh() }
       }
+      .keyboardShortcut(",").accessibilityIdentifier("show-settings")
     }
   }
 
-  private var usageSection: some View {
-    VStack(alignment: .leading, spacing: 9) {
-      HStack(alignment: .firstTextBaseline) {
-        Text(language.text(.remainingQuota))
-          .font(.headline)
-        Spacer(minLength: 4)
-        if let geminiQuota = viewModel.geminiQuota {
-          let stale = viewModel.geminiQuotaIsStale || geminiQuota.isStale()
-          Text(geminiFreshnessText(geminiQuota.fetchedAt, stale: stale))
-            .font(.system(size: 9))
-            .foregroundStyle(stale ? Color.orange : Color.secondary)
-            .lineLimit(1)
+  private var segmented: some View {
+    HStack(spacing: 2) {
+      ForEach([MonitorPage.overview, .trends, .budget], id: \.self) { page in
+        let active = viewModel.page == page
+        Button {
+          viewModel.page = page
+          viewModel.notice = nil
+        } label: {
+          Text(page.title(language))
+            .font(.system(size: 12, weight: active ? .semibold : .medium))
+            .foregroundStyle(active ? Color.primary : .secondary)
+            .frame(maxWidth: .infinity, minHeight: 25)
+            .background {
+              if active {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                  .fill(scheme == .light ? Color.white : Color.white.opacity(0.16))
+                  .shadow(color: .black.opacity(0.09), radius: 1, y: 1)
+              }
+            }
+            .contentShape(Rectangle())
         }
-      }
-
-      quotaRow(
-        label: language == .simplifiedChinese ? "Codex 周额度" : "Codex weekly",
-        remainingPercent: viewModel.snapshot?.remainingPercent,
-        resetsAt: viewModel.snapshot?.resetsAt,
-        color: .primary,
-        barHeight: 9,
-        showsWeeklyCountdown: true
-      )
-
-      ForEach(viewModel.snapshot?.additionalWindows ?? []) { window in
-        additionalWindowSection(window)
-      }
-
-      if let weekly = viewModel.geminiQuota?.weekly {
-        Divider()
-        quotaRow(
-          label: language == .simplifiedChinese ? "Gemini 周额度" : "Gemini weekly",
-          remainingPercent: weekly.remainingPercent,
-          resetsAt: weekly.resetsAt,
-          color: .green,
-          barHeight: 7
-        )
-      }
-
-      if let fiveHour = viewModel.geminiQuota?.fiveHour {
-        Divider()
-        quotaRow(
-          label: language == .simplifiedChinese ? "Gemini 5 小时额度" : "Gemini 5-hour",
-          remainingPercent: fiveHour.remainingPercent,
-          resetsAt: fiveHour.resetsAt,
-          color: .blue,
-          barHeight: 7,
-          showsRelativeCountdown: true
-        )
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier("page-" + page.rawValue)
       }
     }
-    .padding(12)
+    .padding(3)
     .background(
-      LinearGradient(
-        colors: [
-          Color.accentColor.opacity(0.13),
-          Color.accentColor.opacity(0.035),
-        ],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-      ),
-      in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-    )
-    .overlay {
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(.primary.opacity(0.07), lineWidth: 1)
-    }
+      .secondary.opacity(0.115), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
   }
 
-  private func additionalWindowSection(_ window: UsageWindow) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack {
-        Text(windowDisplayName(window))
-          .font(.subheadline.weight(.medium))
-        Spacer()
-        Text(percentText(window.remainingPercent))
-          .font(.subheadline.weight(.semibold))
-          .monospacedDigit()
+  private var overview: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      service(.codex, meters: viewModel.codexMeters)
+      service(.gemini, meters: viewModel.geminiMeters)
+      if let plan = viewModel.ledger.plan,
+        let progress = viewModel.ledger.planReport(at: viewModel.now)?.plan
+      {
+        Button {
+          viewModel.page = .budget
+        } label: {
+          HStack(spacing: 8) {
+            Image(systemName: "timer").foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 3) {
+              Text(plan.meterLabel(language) + " · " + progress.status.title(language))
+                .font(.system(size: 12, weight: .semibold))
+              Text(planHint(plan, progress))
+                .font(.caption).foregroundStyle(
+                  progress.risk == .pacingTooFast ? Color.orange : Color.secondary)
+            }
+            Spacer()
+            chevron
+          }.monitorPanel()
+        }.buttonStyle(.plain)
       }
-
-      UsageProgressBar(
-        value: window.remainingPercent,
-        color: remainingColor(for: window.remainingPercent)
-      )
-      .accessibilityLabel(windowDisplayName(window))
-      .accessibilityValue(percentText(window.remainingPercent))
-
-      HStack {
-        Text(
-          (language == .simplifiedChinese ? "已用 " : "Used ")
-            + percentText(window.usedPercent)
-        )
-        Spacer()
-        Text(
-          "\(language.text(.resetTime)) "
-            + language.resetDisplayText(window.resetsAt)
-        )
-      }
-      .font(.caption)
-      .foregroundStyle(.secondary)
-    }
-    .padding(.top, 2)
-  }
-
-  private func quotaRow(
-    label: String,
-    remainingPercent: Double?,
-    resetsAt: Date?,
-    color: Color,
-    barHeight: CGFloat,
-    showsRelativeCountdown: Bool = false,
-    showsWeeklyCountdown: Bool = false
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 5) {
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text(label)
-          .font(.subheadline.weight(.semibold))
-        Spacer(minLength: 8)
-        Text(percentText(remainingPercent))
-          .font(.system(size: 19, weight: .bold, design: .rounded))
-          .monospacedDigit()
-          .frame(minWidth: 42, alignment: .trailing)
-      }
-
-      UsageProgressBar(
-        value: remainingPercent ?? 0,
-        color: color,
-        height: barHeight
-      )
-      .accessibilityLabel(label)
-      .accessibilityValue(percentText(remainingPercent))
-
-      if showsWeeklyCountdown, let resetsAt {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-          let countdown = language.resetCountdownText(resetsAt, now: context.date)
-          Text([absoluteResetText(resetsAt), countdown].compactMap { $0 }.joined(separator: " · "))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
-            .fixedSize(horizontal: false, vertical: true)
+      Button {
+        viewModel.page = .radar
+      } label: {
+        HStack(spacing: 7) {
+          Image(systemName: "ticket").foregroundStyle(.secondary)
+          Text(cardSummary).lineLimit(1).minimumScaleFactor(0.8)
+          Spacer(minLength: 2)
+          Text(MonitorPage.radar.title(language)).foregroundStyle(.secondary)
+          chevron
         }
-      } else if showsRelativeCountdown {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-          Text(relativeResetText(resetsAt, now: context.date))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
+        .font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, 4).padding(.top, 1)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain).accessibilityIdentifier("show-radar")
+      if !viewModel.isPreview,
+        badgeIntegrationModel.report != nil || badgeIntegrationModel.lastCommandError != nil,
+        !badgeIntegrationModel.isHealthy, !badgeIntegrationModel.isWorking
+      {
+        appearanceSection
+      }
+    }
+  }
+
+  private var cardSummary: String {
+    guard let cards = viewModel.cards else {
+      return language.choose("重置卡 · 待核实", "Reset cards · unavailable")
+    }
+    let count = language.choose("重置卡  \(cards.count) 张", "Reset cards  \(cards.count)")
+    if let expiry = cards.expiry, expiry.timeIntervalSince(viewModel.now) <= 86_400 {
+      return count + language.choose(" · 即将到期", " · expiring")
+    }
+    return count
+  }
+
+  private func planHint(_ plan: BudgetPlan, _ progress: BudgetPlanProgress) -> String {
+    let finish = viewModel.clock.stamp(progress.targetAt, relativeTo: viewModel.now)
+    let reserve = QuotaFormat.percent(plan.reservePercent)
+    if progress.risk == .pacingTooFast {
+      return language.choose(
+        "消耗偏快 · \(finish) 前保留 \(reserve)", "High pace · keep \(reserve) until \(finish)")
+    }
+    return language.choose("目标 \(finish) · 保留 \(reserve)", "Target \(finish) · reserve \(reserve)")
+  }
+
+  private func service(_ provider: QuotaProvider, meters: [QuotaMeter]) -> some View {
+    let codex = provider == .codex
+    let date = codex ? viewModel.lastUpdated : viewModel.geminiQuota?.fetchedAt
+    let pending = codex ? viewModel.isRefreshing : viewModel.isGeminiRefreshing
+    let cached = codex ? viewModel.isShowingCachedQuota : viewModel.geminiQuotaIsStale
+    let source = codex ? "app-server" : viewModel.geminiSource?.name
+    return VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 6) {
+        Image(systemName: codex ? "terminal.fill" : "sparkles")
+          .font(.system(size: codex ? 14 : 16, weight: .semibold))
+          .foregroundStyle(codex ? Color.primary : MonitorPalette.gemini)
+        Text(provider.rawValue).font(.system(size: 14, weight: .semibold))
+        if let source {
+          Text(source).font(.system(size: 10)).foregroundStyle(.secondary)
+            .lineLimit(1).minimumScaleFactor(0.8)
+        }
+        Spacer(minLength: 2)
+        if let date {
+          let old =
+            cached || SharedUsageSnapshot.isStale(updatedAt: date, relativeTo: viewModel.now)
+          Text(
+            (old ? language.choose("上次 ", "Last ") : "")
+              + viewModel.clock.stamp(date, relativeTo: viewModel.now, seconds: true)
+          )
+          .font(.system(size: 10, weight: .medium).monospacedDigit())
+          .foregroundStyle(old ? Color.orange : .secondary)
+          .help(language.choose("本机收到额度的时间", "Time observed on this Mac"))
+        }
+      }
+      if meters.isEmpty {
+        HStack {
+          Text(emptyMessage(provider, pending: pending)).font(.caption)
+            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+          Spacer()
+          retry(provider, disabled: pending)
         }
       } else {
-        Text(absoluteResetText(resetsAt))
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .monospacedDigit()
-      }
-    }
-  }
-
-  private func absoluteResetText(_ date: Date?) -> String {
-    guard let date else {
-      return language == .simplifiedChinese ? "重置时间未知" : "Reset time unknown"
-    }
-    let reset = language.resetDisplayText(date)
-    return language == .simplifiedChinese
-      ? "\(reset) 重置"
-      : "Reset \(reset)"
-  }
-
-  private func relativeResetText(_ date: Date?, now: Date) -> String {
-    guard let date else {
-      return language == .simplifiedChinese ? "重置时间未知" : "Reset time unknown"
-    }
-    let secondsRemaining = date.timeIntervalSince(now)
-    guard secondsRemaining > 0 else {
-      return language == .simplifiedChinese ? "等待重置" : "Awaiting reset"
-    }
-
-    let totalMinutes = max(1, Int(ceil(secondsRemaining / 60)))
-    let hours = totalMinutes / 60
-    let minutes = totalMinutes % 60
-    if language == .simplifiedChinese {
-      if hours > 0 {
-        return "\(hours) 小时 \(minutes) 分钟后重置"
-      }
-      return "\(minutes) 分钟后重置"
-    }
-    if hours > 0 {
-      return "Resets in \(hours)h \(minutes)m"
-    }
-    return "Resets in \(minutes)m"
-  }
-
-  private static let releasesURL = URL(
-    string: "https://github.com/Mintzz666/codex-monitor/releases/latest")!
-
-  private func geminiFreshnessText(_ date: Date, stale: Bool) -> String {
-    let updated = language.lastUpdatedDisplayText(date)
-    if stale {
-      return language == .simplifiedChinese
-        ? "Gemini 缓存 · \(updated)"
-        : "Gemini cached · \(updated)"
-    }
-    return language == .simplifiedChinese
-      ? "Gemini 更新 · \(updated)"
-      : "Gemini updated · \(updated)"
-  }
-
-  private var resetForecastSection: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack(spacing: 8) {
-        Text(language == .simplifiedChinese ? "全局重置预测" : "Global reset")
-          .font(.caption.weight(.semibold))
-          .lineLimit(1)
-        Spacer(minLength: 8)
-        Text(radarStatusText)
-          .font(.system(size: 9))
-          .foregroundStyle(Color.secondary)
-          .lineLimit(1)
-      }
-      HStack(spacing: 8) {
-        forecastWindow(hours: 24, percent: viewModel.resetRadar?.forecast.percent24h)
-        forecastWindow(hours: 48, percent: viewModel.resetRadar?.forecast.percent48h)
-      }
-      HStack {
-        Link("codex-reset.com ↗", destination: ResetRadarClient.sourceURL)
-          .buttonStyle(.plain)
-          .foregroundStyle(Color.accentColor)
-        Spacer()
-        Text(
-          (language == .simplifiedChinese ? "更新 " : "Updated ")
-            + radarUpdateText
-        )
-        .foregroundStyle(.secondary)
-      }
-      .font(.system(size: 9))
-    }
-    .padding(12)
-    .background(
-      .primary.opacity(0.04),
-      in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-    )
-    .help(
-      language == .simplifiedChinese
-        ? "社区实验性概率，不是官方时间表。数据源为 codex-reset.com。"
-        : "Experimental community estimates, not an official schedule. Source: codex-reset.com."
-    )
-  }
-
-  private func forecastWindow(hours: Int, percent: Double?) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 6) {
-      Text(language == .simplifiedChinese ? "\(hours)h 内" : "Within \(hours)h")
-        .font(.caption2)
-        .foregroundStyle(.secondary)
-      Spacer(minLength: 0)
-      Text(
-        radarForecastIsCurrent && percent != nil
-          ? "\(Int(percent!.rounded()))%" : "—"
-      )
-      .font(.system(size: 16, weight: .semibold, design: .rounded))
-      .monospacedDigit()
-    }
-    .padding(.horizontal, 8)
-    .padding(.vertical, 6)
-    .frame(maxWidth: .infinity)
-    .background(Color.accentColor.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
-  }
-
-  private var radarForecastIsCurrent: Bool {
-    viewModel.resetRadarError == nil && viewModel.resetRadar?.forecast.isFresh() == true
-  }
-
-  private var radarUpdateText: String {
-    guard let date = viewModel.resetRadar?.forecast.updatedAt else { return "—" }
-    let formatter = DateFormatter()
-    formatter.locale = language.locale
-    formatter.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "M/d HH:mm"
-    return formatter.string(from: date)
-  }
-
-  private var radarStatusText: String {
-    if viewModel.resetRadarError != nil {
-      return language == .simplifiedChinese ? "来源暂不可用" : "Source unavailable"
-    }
-    guard let forecast = viewModel.resetRadar?.forecast else {
-      return language == .simplifiedChinese ? "等待来源" : "Waiting for source"
-    }
-    guard forecast.isFresh() else {
-      return language == .simplifiedChinese ? "预测已过期" : "Forecast expired"
-    }
-    switch forecast.confidence {
-    case "low": return language == .simplifiedChinese ? "社区 · 低置信度" : "Community · Low"
-    case "medium": return language == .simplifiedChinese ? "社区 · 中置信度" : "Community · Medium"
-    case "high": return language == .simplifiedChinese ? "社区 · 高置信度" : "Community · High"
-    default: return language == .simplifiedChinese ? "社区估计" : "Community estimate"
-    }
-  }
-
-  private var actionsSection: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 10) {
-        Toggle(
-          language.text(.launchAtLogin),
-          isOn: Binding(
-            get: { viewModel.launchAtLoginEnabled },
-            set: { viewModel.setLaunchAtLogin($0) }
-          )
-        )
-        .toggleStyle(CompactSwitchToggleStyle())
-        .fixedSize()
-        Spacer(minLength: 4)
-        Text(viewModel.lastUpdatedDisplayText(for: language))
-          .font(.caption2.monospacedDigit())
-          .foregroundStyle(viewModel.isShowingCachedQuota ? Color.orange : Color.secondary)
-          .help("\(language.text(.refreshTime)) · \(autoRefreshText)")
-        Button {
-          Task { await viewModel.refresh(forceRadar: true) }
-        } label: {
-          Image(systemName: "arrow.clockwise")
+        ForEach(meters) { meter in
+          MeterLine(meter: meter, now: viewModel.now, clock: viewModel.clock, language: language)
         }
-        .keyboardShortcut("r")
-        .disabled(viewModel.isRefreshing)
-        .help(language.text(.refreshNow))
-        .accessibilityLabel(language.text(.refreshNow))
-        Button(language.text(.quit)) {
-          NSApplication.shared.terminate(nil)
-        }
-        .keyboardShortcut("q")
-      }
-      .font(.caption)
-      .buttonStyle(.plain)
-
-      if viewModel.launchAtLoginRequiresApproval {
-        HStack {
-          Text(language == .simplifiedChinese ? "登录启动等待系统批准" : "Login item approval needed")
-          Spacer()
-          Button(language == .simplifiedChinese ? "打开系统设置" : "Open System Settings") {
-            viewModel.openLoginSettings()
+        if cached {
+          HStack {
+            Text(language.choose("本次读取失败，记录不参与估算", "Read failed. Estimates paused."))
+              .foregroundStyle(.secondary).font(.caption)
+            Spacer(minLength: 4)
+            retry(provider, disabled: pending)
           }
-          .buttonStyle(.plain)
-          .foregroundStyle(Color.accentColor)
+        } else if codex && viewModel.snapshot?.accountFingerprint == nil {
+          Text(language.choose("账号未核实，仅显示本次读数", "Account not verified. Display only."))
+            .font(.caption).foregroundStyle(.secondary)
         }
-        .font(.caption)
       }
-
-      if let launchAtLoginError =
-        viewModel.launchAtLoginErrorText(for: language)
-      {
-        Text(launchAtLoginError)
-          .font(.caption)
-          .foregroundStyle(.red)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
+    }.monitorPanel()
   }
 
-  private var autoRefreshText: String {
-    language == .simplifiedChinese
-      ? "每分钟自动更新"
-      : "Updates every minute"
+  private func emptyMessage(_ provider: QuotaProvider, pending: Bool) -> String {
+    if pending { return language.choose("正在获取额度…", "Reading quota…") }
+    if provider == .gemini {
+      return language.choose(
+        "未读到额度，请检查 Google 客户端登录状态", "Check your sign-in in Antigravity or Gemini.")
+    }
+    let error = viewModel.errorMessage ?? ""
+    if error.contains("未登录") || error.contains("sign in") {
+      return language.choose("请在 Codex 登录后重试", "Sign in to Codex and retry.")
+    }
+    return language.choose("暂未读到额度，请核对客户端与网络", "No reading. Check Codex and your connection.")
   }
 
-  private func remainingColor(for remainingPercent: Double?) -> Color {
-    guard let remaining = remainingPercent else {
-      return .secondary
-    }
-    if remaining <= 10 {
-      return .red
-    }
-    if remaining <= 25 {
-      return .orange
-    }
-    return .green
-  }
-
-  private func errorPanel(_ message: String) -> some View {
-    HStack(alignment: .top, spacing: 8) {
-      Image(systemName: "exclamationmark.triangle.fill")
-        .foregroundStyle(.orange)
-      Text(message)
-        .font(.caption)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .padding(10)
-    .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-  }
-
-  private func percentText(_ value: Double?) -> String {
-    guard let value else {
-      return "--"
-    }
-    return "\(Int(value.rounded()))%"
-  }
-
-  private func windowDisplayName(_ window: UsageWindow) -> String {
-    if let label = window.label, !label.isEmpty, label.lowercased() != "codex" {
-      return label
-    }
-    let minutes = window.windowDurationMinutes
-    if minutes % 1_440 == 0 {
-      let days = minutes / 1_440
-      return language == .simplifiedChinese ? "\(days) 天窗口" : "\(days)-day window"
-    }
-    if minutes % 60 == 0 {
-      let hours = minutes / 60
-      return language == .simplifiedChinese ? "\(hours) 小时窗口" : "\(hours)-hour window"
-    }
-    return language == .simplifiedChinese ? "\(minutes) 分钟窗口" : "\(minutes)-minute window"
-  }
-}
-
-private struct AppearanceIntegrationRow: View {
-  @ObservedObject var model: BadgeIntegrationViewModel
-  @Binding var language: AppLanguage
-  let onOpen: () -> Void
-
-  var body: some View {
-    Button(action: onOpen) {
-      HStack(spacing: 8) {
-        Image(systemName: model.isHealthy ? "circle.fill" : "circle.dashed")
-          .font(.system(size: 9, weight: .semibold))
-          .foregroundStyle(model.isHealthy ? Color.green : Color.orange)
-        Text(language == .simplifiedChinese ? "ChatGPT 外观增强" : "ChatGPT appearance")
-          .font(.caption.weight(.medium))
-        Spacer(minLength: 4)
-        if model.isWorking {
-          ProgressView().controlSize(.mini)
+  private func retry(_ provider: QuotaProvider, disabled: Bool) -> some View {
+    Button(language.choose("重试", "Retry")) {
+      Task {
+        if provider == .codex {
+          await viewModel.refreshCodex()
         } else {
-          Text(model.summary(for: language))
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-        }
-        Image(systemName: "chevron.right")
-          .font(.system(size: 9, weight: .semibold))
-          .foregroundStyle(.tertiary)
-      }
-      .contentShape(Rectangle())
-      .padding(.vertical, 3)
-    }
-    .buttonStyle(.plain)
-    .help(
-      language == .simplifiedChinese
-        ? "查看连接状态并管理外观增强" : "Check connection and manage the appearance add-on"
-    )
-    .accessibilityLabel(
-      language == .simplifiedChinese
-        ? "ChatGPT 外观增强，\(model.summary(for: language))"
-        : "ChatGPT appearance, \(model.summary(for: language))")
-  }
-}
-
-@available(macOS 14.0, *)
-private struct SettingsAppearanceSection: View {
-  @ObservedObject var model: BadgeIntegrationViewModel
-  @Binding var language: AppLanguage
-  @Environment(\.openSettings) private var openSettings
-
-  var body: some View {
-    AppearanceIntegrationRow(model: model, language: $language) {
-      openSettings()
-    }
-  }
-}
-
-private struct WindowAppearanceSection: View {
-  @ObservedObject var model: BadgeIntegrationViewModel
-  @Binding var language: AppLanguage
-  @Environment(\.openWindow) private var openWindow
-
-  var body: some View {
-    AppearanceIntegrationRow(model: model, language: $language) {
-      openWindow(id: "badge-integration")
-    }
-  }
-}
-
-private struct LanguageSwitcher: View {
-  @Binding var language: AppLanguage
-  let pendingLanguage: AppLanguage?
-  let isSwitching: Bool
-  let switchingText: String
-
-  var body: some View {
-    HStack(spacing: 2) {
-      languageButton(
-        title: "中",
-        value: .simplifiedChinese,
-        accessibilityLabel: "中文"
-      )
-      languageButton(
-        title: "EN",
-        value: .english,
-        accessibilityLabel: "English"
-      )
-    }
-    .padding(2)
-    .background(
-      .secondary.opacity(0.12),
-      in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-    )
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel(language.text(.languagePicker))
-  }
-
-  private func languageButton(
-    title: String,
-    value: AppLanguage,
-    accessibilityLabel: String
-  ) -> some View {
-    let isPending = isSwitching && pendingLanguage == value
-
-    return Button {
-      language = value
-    } label: {
-      ZStack {
-        Text(title)
-          .font(.system(size: 10, weight: .semibold, design: .rounded))
-          .opacity(isPending ? 0 : 1)
-
-        if isPending {
-          ProgressView()
-            .controlSize(.mini)
-            .accessibilityHidden(true)
+          await viewModel.refreshGemini()
         }
       }
-      .foregroundStyle(language == value ? .primary : .secondary)
-      .frame(width: 32, height: 20)
-      .background(
-        language == value
-          ? Color(nsColor: .controlBackgroundColor)
-          : .clear,
-        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-      )
-      .shadow(
-        color: language == value ? .black.opacity(0.12) : .clear,
-        radius: 1,
-        y: 1
-      )
-    }
-    .buttonStyle(.plain)
-    .disabled(isSwitching)
-    .accessibilityLabel(accessibilityLabel)
-    .accessibilityValue(isPending ? switchingText : "")
-    .help(isPending ? switchingText : accessibilityLabel)
-  }
-}
-
-private struct UsageProgressBar: View {
-  let value: Double
-  let color: Color
-  let height: CGFloat
-
-  init(value: Double, color: Color, height: CGFloat = 9) {
-    self.value = value
-    self.color = color
-    self.height = height
+    }.controlSize(.small).disabled(disabled)
   }
 
-  var body: some View {
-    GeometryReader { geometry in
-      ZStack(alignment: .leading) {
-        Capsule()
-          .fill(.secondary.opacity(0.18))
-
-        Capsule()
-          .fill(
-            LinearGradient(
-              colors: [color.opacity(0.72), color],
-              startPoint: .leading,
-              endPoint: .trailing
-            )
-          )
-          .frame(
-            width: geometry.size.width * min(1, max(0, value / 100))
-          )
-          .shadow(color: color.opacity(0.28), radius: 3, y: 1)
-      }
+  private var footer: some View {
+    VStack(spacing: 10) {
+      Divider()
+      HStack(spacing: 10) {
+        Text(language.choose("账号共享 · 本机观测", "Account totals · local readings"))
+          .font(.system(size: 11))
+          .lineLimit(1).minimumScaleFactor(0.8)
+          .foregroundStyle(.secondary)
+        Spacer(minLength: 0)
+        Button {
+          Task { await viewModel.copyHandoff() }
+        } label: {
+          Label(
+            viewModel.isCopying
+              ? language.choose("正在核对", "Checking")
+              : language.choose("交接摘要", "Handoff"), systemImage: "doc.on.doc")
+        }
+        .buttonStyle(.plain).disabled(viewModel.isCopying)
+        .help(
+          language.choose("重新读取两份额度并复制脱敏摘要", "Refresh both accounts and copy a sanitized summary")
+        )
+        .accessibilityIdentifier("copy-handoff")
+        Button {
+          NSApplication.shared.terminate(nil)
+        } label: {
+          Image(systemName: "power").frame(width: 18, height: 18)
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .keyboardShortcut("q").help(language.text(.quit)).accessibilityLabel(language.text(.quit))
+      }.font(.system(size: 11, weight: .medium))
     }
-    .frame(height: height)
   }
-}
 
-private struct CompactSwitchToggleStyle: ToggleStyle {
-  func makeBody(configuration: Configuration) -> some View {
-    Button {
-      configuration.isOn.toggle()
-    } label: {
-      HStack(spacing: 6) {
-        configuration.label
-        Capsule()
-          .fill(configuration.isOn ? Color.accentColor : .secondary.opacity(0.25))
-          .frame(width: 26, height: 16)
-          .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-            Circle()
-              .fill(.white)
-              .padding(2)
-              .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
-          }
-      }
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
+  private var chevron: some View {
+    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(
+      .tertiary)
+  }
+
+  private func iconButton(_ icon: String, _ label: String, action: @escaping () -> Void)
+    -> some View
+  {
+    Button(action: action) {
+      Image(systemName: icon)
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(.secondary)
+        .frame(width: 23, height: 22)
+        .contentShape(Rectangle())
+    }.buttonStyle(.plain).help(label).accessibilityLabel(label)
   }
 }

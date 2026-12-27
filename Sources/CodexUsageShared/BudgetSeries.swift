@@ -43,9 +43,10 @@ enum BudgetSeries {
     // A missing reset date cannot identify the allowance cycle for a rate calculation.
     guard end.resetsAt != nil else { return nil }
     let target = end.observedAt.addingTimeInterval(-period)
-    guard let start = samples.min(by: {
-      abs($0.observedAt.timeIntervalSince(target)) < abs($1.observedAt.timeIntervalSince(target))
-    }), abs(start.observedAt.timeIntervalSince(target)) <= anchorTolerance
+    guard
+      let start = samples.min(by: {
+        abs($0.observedAt.timeIntervalSince(target)) < abs($1.observedAt.timeIntervalSince(target))
+      }), abs(start.observedAt.timeIntervalSince(target)) <= anchorTolerance
     else { return nil }
     let drop = start.remainingPercent - end.remainingPercent
     let uncertainty = (start.resolution + end.resolution) / 2
