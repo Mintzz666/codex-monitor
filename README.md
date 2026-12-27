@@ -24,10 +24,16 @@ one place. No separate Badge installation is required.
 
 | At a glance | On your desktop | Inside ChatGPT |
 |---|---|---|
-| Codex and Gemini quota, reset times, and public reset radar | Codex quota and recent Token activity in WidgetKit | Quota badge, folder colors, Recent thread matching and Token shades |
+| Codex and Gemini quota, reset times, and public reset radar | Dual balances and recent Codex Token activity in WidgetKit | Quota badge, folder colors, Recent thread matching and Token shades |
 
 <p align="center"><img src="docs/images/usage-popover-en.png" width="344" alt="Codex Monitor English menu preview with example usage values" /></p>
 <p align="center"><sub>Preview with example usage values. The app supports English and Simplified Chinese.</sub></p>
+
+## 1.8.0 candidate
+
+The local candidate adds independent balances, recent usage trends, a depletion
+range, a one-window Persistent budget, opt-in alerts and a handoff summary.
+Singapore time is the default. See [usage and limitations](docs/release-notes/v1.8.0.md).
 
 ## Changes in 1.7.1
 
@@ -79,8 +85,8 @@ ChatGPT with ⌘Q and reopen it from its usual icon; no reinstall is needed.
 | Component | Source | Refresh |
 |---|---|---|
 | Menu bar app | Local `codex app-server` | About once a minute after a successful read |
-| Gemini quota | Running Antigravity or Gemini for Mac, with a fallback to the signed-in Gemini for Mac CLI | About once a minute with Antigravity open, about every two minutes otherwise |
-| Desktop widgets | Sanitized App Group snapshot; loopback fallback for supported builds | WidgetKit timeline |
+| Gemini quota | Running Antigravity or Gemini for Mac, with a fallback to the signed-in Gemini for Mac CLI | About 60 seconds after desktop reads, 105 seconds after CLI reads |
+| Desktop widgets | Local loopback first, cached Codex status offline | WidgetKit timeline |
 | ChatGPT appearance | The same Monitor quota snapshot; included local helper | About every 5 seconds |
 | Global reset radar | Public [codex-reset.com](https://codex-reset.com/) records and forecast | About every 5 minutes while Monitor runs |
 

@@ -1,7 +1,7 @@
 Codex Usage Badge 本机优化构建
 
 当前标准构建：mintzz-independent-quota（上游 v0.9.1）
-SHA-256：78675a79cfa1b756b7309f7bace262769f7a50c5f62742d0a5a4fb0d2582db96
+SHA-256：f1eb4b0af07b58265821e877f7c9b020db55be19417c9c25435494188a9898ff
 版本记录核验日期：2026-12-27
 详细版本记录：当前优化版记录.json
 

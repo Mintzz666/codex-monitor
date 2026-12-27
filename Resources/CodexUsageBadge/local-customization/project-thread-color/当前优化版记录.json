@@ -4,7 +4,7 @@
   "upstream_release": "0.9.1",
   "build_id": "mintzz-independent-quota",
   "canonical_file": "agent-folder-color.cjs",
-  "sha256": "78675a79cfa1b756b7309f7bace262769f7a50c5f62742d0a5a4fb0d2582db96",
+  "sha256": "f1eb4b0af07b58265821e877f7c9b020db55be19417c9c25435494188a9898ff",
   "active_file": "../../agent.cjs",
   "features": [
     "Conversation markers inherit the exact containing project-folder color in ChatGPT and Codex views.",

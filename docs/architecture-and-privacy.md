@@ -3,24 +3,20 @@
 ## Data flow
 
 ```text
-macOS Codex login
-      │ local JSON-RPC/stdin-stdout
-      ▼
-codex app-server ──► macOS menu model ──┬──► App Group snapshot ──► macOS Widget
-                                        └──► loopback usage bridge ──► macOS Widget (fallback)
+Codex app-server ──────────────┐
+                               ├──► Native status menu + budget monitor
+Local Google client / CLI ─────┘       ├──► loopback v2 ──► WidgetKit and Badge
+                                       └──► Codex cache ──► WidgetKit offline
 
-Codex Monitor ── unauthenticated public JSON ──► codex-reset.com
+Optional community forecast ◄── public requests to codex-reset.com
 ```
 
-WidgetKit reads a sanitized App Group snapshot. Supported development and ad-hoc
-configurations can provide widget data through the local loopback usage bridge.
-The widget waits for the complete TCP response and keeps display fields in its
-private fallback cache. If Monitor responds with an empty account snapshot, the
-widget clears that cache. If Monitor is unreachable, it can show the last reading.
-
-Monitor adds the Gemini weekly and 5-hour values, reset times and fetch time to
-the same loopback response for the sidebar badge. It holds Gemini readings in
-memory. The widget and persistent Codex cache continue to use the Codex snapshot.
+The widget prefers the live bridge even when the App Group has a cached reading.
+It schedules per-window expiration entries. WidgetKit decides when timelines are
+displayed. A reachable bridge can clear the Codex cache while still providing
+Gemini values. A disconnected widget marks the Codex record as historical.
+Only Codex display fields go to the widget private cache. The system may keep a
+rendered widget or delivered notification independently of Monitor.
 
 ## macOS boundary
 
@@ -33,11 +29,17 @@ send access or refresh token values; the raw account ID is not included in
 snapshots or network requests. The included Badge helper uses the same minimal
 identity check before accepting a shared quota snapshot.
 
-Persisted macOS usage data is limited to display-oriented values such as quota
-percentage, reset time, recent daily token counts, and language. The repository
-contains no live account snapshot.
+The App Group stores the last verified Codex snapshot and widget preferences.
+A separate local file at `~/Library/Application Support/Codex Monitor/usage-ledger-v1.json`
+stores the current Codex fingerprint, a bounded history of percentages and times,
+budget and deduplication state. Only the owner can read the file. Monitor verifies
+the identity again before resuming estimates. It keeps Gemini readings, source
+and budget in memory. A source change starts a new Gemini history. An account
+change inside the same process is not observable, so clear the session manually.
+Only an explicit handoff action copies the account-level summary. Clipboard and
+notification history may be retained by macOS. No chats or task names are needed.
 
-The TCP fallback is restricted to loopback, with at most eight simultaneous
+The TCP bridge is restricted to loopback, with at most eight simultaneous
 connections and a two-second lifetime per connection. If all ports are busy,
 Monitor retries with a delay that doubles from one to thirty seconds. A local
 process can read the display payload. The account fingerprint binds a reading
@@ -55,10 +57,15 @@ the legacy mirror, even when empty. If that entry is absent, Monitor accepts
 the legacy Codex response, including older replies without a product ID.
 Other products cannot supply a missing window. The weekly interval closest
 to seven days wins among valid windows in the six-to-eight-day range.
-The menu refreshes at least once a minute under normal conditions, and
+A five-hour-only reply remains usable. The menu normally polls Codex 60 seconds after a successful read, and
 sooner near an upcoming reset. A failed attempt backs off for 15, 30, then
 60 seconds. A crossed reset makes a cached reading stale. Only a successful
-server reading can restore the displayed allowance.
+server reading can restore the displayed allowance. Each window has a 150-second
+freshness limit. A change of identity or window, a long gap or a backwards clock
+jump invalidates comparisons. Budget estimates use recent percentage changes
+and their display resolution. They do not use Token counts or attribute usage to
+a device. Once a plan has started, deadline changes can shorten it but never extend
+it beyond an observed reset. The local monitor performs no task control.
 
 ## Global reset history and forecast
 
@@ -68,7 +75,7 @@ no authentication, use a marked `User-Agent`, and send no cookies, account
 identifiers, Codex credentials, or quota-usage values.
 
 The menu displays the source's 24-hour and 48-hour reset probabilities,
-confidence and update time. While the app runs, it checks the source about every five
+confidence and update time. While the feature is enabled, it checks the source about every five
 minutes; manual refresh can request an update sooner. The client honors
 `Retry-After` on HTTP 429 responses. If a forecast is over 30 minutes old or a
 source check fails, the app hides the probability values and keeps cached reset
@@ -94,7 +101,7 @@ history available.
   can be unavailable while the quota remains usable.
 - Successful background refreshes wait one minute between polls. Failed reads
   retry after 15, 30, then 60 seconds. Network recovery triggers a refresh, and
-  the existing wake handler refreshes stale data. These hooks run inside the app.
+  the wake handler requests fresh data independently for both services. These hooks run inside the app.
 - Reset data: unauthenticated public JSON requests to codex-reset.com; no
   account-specific data is sent.
 - Gemini quota comes from the local service of a running Antigravity or Gemini

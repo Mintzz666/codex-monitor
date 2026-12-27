@@ -1,7 +1,7 @@
 function buildQuotaModel(response, now = Date.now()) {
   const snapshot = pickCodexSnapshot(response);
   const windows = [snapshot?.primary, snapshot?.secondary]
-    .filter(window => Number.isFinite(window?.usedPercent));
+    .filter(window => Number.isFinite(window?.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100);
   const week = 7 * 1440;
   const weekly = windows.filter(window => window.windowDurationMins >= 6 * 1440 && window.windowDurationMins <= 8 * 1440)
     .sort((a, b) => Math.abs(a.windowDurationMins - week) - Math.abs(b.windowDurationMins - week))[0];
@@ -9,7 +9,7 @@ function buildQuotaModel(response, now = Date.now()) {
     if (!window) return null;
     const reset = window.resetsAt * 1000;
     return {
-      percent: Math.max(0, Math.min(100, Math.round(100 - window.usedPercent))),
+      percent: 100 - window.usedPercent,
       resetsAt: Number.isFinite(window.resetsAt) && Number.isSafeInteger(Math.round(reset)) ? reset : null
     };
   }
@@ -24,7 +24,7 @@ function buildQuotaModel(response, now = Date.now()) {
   function geminiWindow(window) {
     const percent = window?.remainingPercent;
     return Number.isFinite(percent) && percent >= 0 && percent <= 100 ? {
-      percent: Math.round(percent),
+      percent,
       resetsAt: Number.isFinite(window.resetsAt) ? window.resetsAt : null
     } : null;
   }
@@ -76,8 +76,20 @@ function presentQuota(model, now = Date.now()) {
     deadline.push(at + 150000);
     return true;
   }
+  // Mirror QuotaFormat.percent. Keep the raw value for the gauge and VoiceOver.
+  function digits(value) {
+    if (!Number.isFinite(value)) return '—';
+    if (value > 0 && value < 0.1) return '<0.1%';
+    if (value > 99 && value < 100) return '>99%';
+    if (value < 10 && !Number.isInteger(value)) {
+      const scaled = value * 10;
+      if (Number.isInteger(value * 4) && scaled % 2 === 0.5) return (Math.floor(scaled) / 10).toFixed(1) + '%';
+      return Math.min(9.9, value).toFixed(1) + '%';
+    }
+    return Math.round(value) + '%';
+  }
   function tone(percent) {
-    return percent === null ? 'muted' : percent < 10 ? 'danger' : percent <= 50 ? 'warning' : 'normal';
+    return percent === null ? 'muted' : percent <= 10 ? 'danger' : percent <= 25 ? 'warning' : 'normal';
   }
   function meter(key, label, reading, isFresh) {
     const resetsAt = reading?.resetsAt;
@@ -85,8 +97,8 @@ function presentQuota(model, now = Date.now()) {
     const percent = isFresh && !awaiting ? reading?.percent ?? null : null;
     const reset = percent !== null ? formatDate(resetsAt) : null;
     if (percent !== null && reset) deadline.push(resetsAt);
-    return { key, label, percent, tone: tone(percent), title:
-      `${label}：${awaiting ? '已到重置时间，等待核实' : percent === null ? '暂不可用' : `剩余 ${percent}%`}${reset ? `，${reset} 重置` : ''}` };
+    return { key, label, percent, digits: digits(percent), tone: tone(percent), title:
+      `${label}：${awaiting ? '已到重置时间，等待核实' : percent === null ? '暂不可用' : `剩余 ${digits(percent)}`}${reset ? `，${reset} 重置` : ''}` };
   }
   function creditDetails(credits, codexFresh) {
     if (!credits || !codexFresh || (credits.count > 0 && Number.isFinite(credits.expiresAt) && credits.expiresAt <= now)) return null;
@@ -101,7 +113,9 @@ function presentQuota(model, now = Date.now()) {
   const geminiFresh = fresh(gemini);
   const codexFiveHour = meter('five-hour', '5h额度', codex?.fiveHour, codexFresh);
   const codexWeekly = meter('weekly', '周额度', codex?.weekly, codexFresh);
-  const showWeek = !!codex?.weekly && (!codex.fiveHour || codex.plan.startsWith('pro'));
+  const prefersWeek = !!codex?.weekly && (!codex.fiveHour || codex.plan.startsWith('pro'));
+  const showWeek = codexWeekly.percent !== null && codexFiveHour.percent === null ? true
+    : codexWeekly.percent === null && codexFiveHour.percent !== null ? false : prefersWeek;
   const primary = showWeek ? codexWeekly : codexFiveHour;
   const rings = codex?.plan === 'plus' && !gemini ? [codexFiveHour, codexWeekly] : null;
   const geminiQuota = gemini ? {
@@ -118,10 +132,10 @@ function presentQuota(model, now = Date.now()) {
   const title = (geminiQuota ? ['Gemini 剩余额度', geminiQuota.weekly.title, geminiQuota.fiveHour.title, heading] : [heading])
     .concat(rings ? rings.map(ring => ring.title) : details, resetCredits?.lines ?? []).join('\n');
   return {
-    percent: primary.percent, tone: primary.tone, title, resetCredits, rings, geminiQuota,
+    percent: primary.percent, digits: primary.digits, tone: primary.tone, title, resetCredits, rings, geminiQuota,
     mode: geminiQuota ? 'combined' : rings ? 'dual' : 'single',
     windowLabel: showWeek ? '周' : '', codexLabel: showWeek ? 'Codex 周' : codex?.fiveHour ? 'Codex 5h' : 'Codex',
-    codexTitle: primary.title,
+    codexTitle: prefersWeek === showWeek ? primary.title : [primary.title, (prefersWeek ? codexWeekly : codexFiveHour).title].join('\n'),
     updatedAt: Math.max(codexFresh ? codex.updatedAt : 0, geminiFresh ? gemini.updatedAt : 0) || null,
     stale: !codexAvailable && !geminiAvailable, codexAvailable, geminiAvailable,
     nextChange: deadline.length ? Math.min(...deadline) : null

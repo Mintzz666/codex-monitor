@@ -16,6 +16,11 @@
 
 ---
 
+## 1.8.0 候选版
+
+双订阅菜单栏、趋势、预计耗尽区间、Persistent 预算、智能提醒和交接摘要已加入本地候选版。
+默认新加坡时间。可在齿轮中管理外观增强、登录启动与语言。[使用说明与限制](docs/release-notes/v1.8.0.md)
+
 ## 1.7.1 更新
 
 修复刷新额度时子进程关闭管道导致的退出或空转。[版本说明](docs/release-notes/v1.7.1.md)
@@ -33,7 +38,7 @@
 
 | 菜单栏一览 | 桌面常驻 | ChatGPT 外观增强 |
 |---|---|---|
-| Codex 和 Gemini 剩余额度、重置时间和公开重置雷达 | WidgetKit 小组件显示 Codex 额度与近期 Token 用量 | 额度徽章、文件夹颜色继承、Recent 会话匹配与 Token 色阶 |
+| Codex 和 Gemini 剩余额度、重置时间和公开重置雷达 | WidgetKit 显示双订阅余额与近期 Codex Token 用量 | 额度徽章、文件夹颜色继承、Recent 会话匹配与 Token 色阶 |
 
 <p align="center"><img src="docs/images/usage-popover.png" width="344" alt="Codex Monitor 中文菜单示意图，使用演示用量数据" /></p>
 <p align="center"><sub>用量为演示数据。应用支持简体中文和 English。</sub></p>
@@ -58,7 +63,7 @@
    该功能需要 ChatGPT 自带的 Node.js 运行时。
 
 ChatGPT Plus 用户可用自己的 ChatGPT 账号登录 Codex，查看该账号实际返回的额度。
-Gemini 功能可选。菜单仅在读到 Gemini 额度时显示相应的额度条。
+Gemini 功能可选。连接失败时保留服务入口并支持单独重试。
 
 **macOS 13+ · 同时支持 Apple Silicon 与 Intel。** 社区构建使用临时签名；
 首次启动受系统拦截时，按 macOS 的“打开”或“仍要打开”流程处理，也可自行构建。
@@ -74,8 +79,8 @@ Windows 仍属后续移植方向；仓库中的上游 Windows 参考代码不代
 | 组件 | 数据来源 | 刷新方式 |
 |---|---|---|
 | 菜单栏 | 本机 `codex app-server` | 成功读取后约每分钟 |
-| Gemini 额度 | 运行中的 Antigravity 或 Gemini for Mac，失败时尝试 Gemini for Mac 自带且已登录的 CLI | Antigravity 运行时约每分钟，其他情况约每两分钟 |
-| 桌面小组件 | 脱敏 App Group 快照；支持的构建可回退到本机回环接口 | WidgetKit 时间线 |
+| Gemini 额度 | 运行中的 Antigravity 或 Gemini for Mac，失败时尝试 Gemini for Mac 自带且已登录的 CLI | 桌面服务成功后约 60 秒，CLI 成功后约 105 秒 |
+| 桌面小组件 | 优先使用本机回环接口，断开时回退到 Codex 缓存 | WidgetKit 时间线 |
 | ChatGPT 外观增强 | 同一份 Monitor 额度快照；内置本地后台助手 | 约每 5 秒 |
 | 全局重置雷达 | [codex-reset.com](https://codex-reset.com/) 的公开记录与预测 | Monitor 运行时约每 5 分钟 |
 
@@ -118,7 +123,8 @@ make xcode-project
 项目不包含统计分析、广告、云数据库或 Monitor 自营后端。用量通过本机 Codex
 app-server 读取，登录凭据由 Codex 管理。账号切换检查会读取本地认证文件以生成
 身份指纹，不使用访问令牌或刷新令牌的值。公开重置数据请求不携带 Codex 凭据或额度数据。
-Gemini 复用本机 Google 客户端的登录状态，额度只保存在内存中。
+Monitor 将 Gemini 额度与计划保留在内存中。Codex 的本机有限历史按已核实的账号隔离。
+启用提醒或复制摘要后，系统通知中心与剪贴板可能保留额度信息。
 
 [架构与隐私](docs/architecture-and-privacy.md) ·
 [发布流程](docs/releasing.md) ·

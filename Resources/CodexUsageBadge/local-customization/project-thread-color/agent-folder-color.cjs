@@ -62,7 +62,7 @@ function pickCodexSnapshot(response) {
 function buildQuotaModel(response, now = Date.now()) {
   const snapshot = pickCodexSnapshot(response);
   const windows = [snapshot?.primary, snapshot?.secondary]
-    .filter(window => Number.isFinite(window?.usedPercent));
+    .filter(window => Number.isFinite(window?.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100);
   const week = 7 * 1440;
   const weekly = windows.filter(window => window.windowDurationMins >= 6 * 1440 && window.windowDurationMins <= 8 * 1440)
     .sort((a, b) => Math.abs(a.windowDurationMins - week) - Math.abs(b.windowDurationMins - week))[0];
@@ -70,7 +70,7 @@ function buildQuotaModel(response, now = Date.now()) {
     if (!window) return null;
     const reset = window.resetsAt * 1000;
     return {
-      percent: Math.max(0, Math.min(100, Math.round(100 - window.usedPercent))),
+      percent: 100 - window.usedPercent,
       resetsAt: Number.isFinite(window.resetsAt) && Number.isSafeInteger(Math.round(reset)) ? reset : null
     };
   }
@@ -85,7 +85,7 @@ function buildQuotaModel(response, now = Date.now()) {
   function geminiWindow(window) {
     const percent = window?.remainingPercent;
     return Number.isFinite(percent) && percent >= 0 && percent <= 100 ? {
-      percent: Math.round(percent),
+      percent,
       resetsAt: Number.isFinite(window.resetsAt) ? window.resetsAt : null
     } : null;
   }
@@ -137,8 +137,20 @@ function presentQuota(model, now = Date.now()) {
     deadline.push(at + 150000);
     return true;
   }
+  // Mirror QuotaFormat.percent. Keep the raw value for the gauge and VoiceOver.
+  function digits(value) {
+    if (!Number.isFinite(value)) return '—';
+    if (value > 0 && value < 0.1) return '<0.1%';
+    if (value > 99 && value < 100) return '>99%';
+    if (value < 10 && !Number.isInteger(value)) {
+      const scaled = value * 10;
+      if (Number.isInteger(value * 4) && scaled % 2 === 0.5) return (Math.floor(scaled) / 10).toFixed(1) + '%';
+      return Math.min(9.9, value).toFixed(1) + '%';
+    }
+    return Math.round(value) + '%';
+  }
   function tone(percent) {
-    return percent === null ? 'muted' : percent < 10 ? 'danger' : percent <= 50 ? 'warning' : 'normal';
+    return percent === null ? 'muted' : percent <= 10 ? 'danger' : percent <= 25 ? 'warning' : 'normal';
   }
   function meter(key, label, reading, isFresh) {
     const resetsAt = reading?.resetsAt;
@@ -146,8 +158,8 @@ function presentQuota(model, now = Date.now()) {
     const percent = isFresh && !awaiting ? reading?.percent ?? null : null;
     const reset = percent !== null ? formatDate(resetsAt) : null;
     if (percent !== null && reset) deadline.push(resetsAt);
-    return { key, label, percent, tone: tone(percent), title:
-      `${label}：${awaiting ? '已到重置时间，等待核实' : percent === null ? '暂不可用' : `剩余 ${percent}%`}${reset ? `，${reset} 重置` : ''}` };
+    return { key, label, percent, digits: digits(percent), tone: tone(percent), title:
+      `${label}：${awaiting ? '已到重置时间，等待核实' : percent === null ? '暂不可用' : `剩余 ${digits(percent)}`}${reset ? `，${reset} 重置` : ''}` };
   }
   function creditDetails(credits, codexFresh) {
     if (!credits || !codexFresh || (credits.count > 0 && Number.isFinite(credits.expiresAt) && credits.expiresAt <= now)) return null;
@@ -162,7 +174,9 @@ function presentQuota(model, now = Date.now()) {
   const geminiFresh = fresh(gemini);
   const codexFiveHour = meter('five-hour', '5h额度', codex?.fiveHour, codexFresh);
   const codexWeekly = meter('weekly', '周额度', codex?.weekly, codexFresh);
-  const showWeek = !!codex?.weekly && (!codex.fiveHour || codex.plan.startsWith('pro'));
+  const prefersWeek = !!codex?.weekly && (!codex.fiveHour || codex.plan.startsWith('pro'));
+  const showWeek = codexWeekly.percent !== null && codexFiveHour.percent === null ? true
+    : codexWeekly.percent === null && codexFiveHour.percent !== null ? false : prefersWeek;
   const primary = showWeek ? codexWeekly : codexFiveHour;
   const rings = codex?.plan === 'plus' && !gemini ? [codexFiveHour, codexWeekly] : null;
   const geminiQuota = gemini ? {
@@ -179,10 +193,10 @@ function presentQuota(model, now = Date.now()) {
   const title = (geminiQuota ? ['Gemini 剩余额度', geminiQuota.weekly.title, geminiQuota.fiveHour.title, heading] : [heading])
     .concat(rings ? rings.map(ring => ring.title) : details, resetCredits?.lines ?? []).join('\n');
   return {
-    percent: primary.percent, tone: primary.tone, title, resetCredits, rings, geminiQuota,
+    percent: primary.percent, digits: primary.digits, tone: primary.tone, title, resetCredits, rings, geminiQuota,
     mode: geminiQuota ? 'combined' : rings ? 'dual' : 'single',
     windowLabel: showWeek ? '周' : '', codexLabel: showWeek ? 'Codex 周' : codex?.fiveHour ? 'Codex 5h' : 'Codex',
-    codexTitle: primary.title,
+    codexTitle: prefersWeek === showWeek ? primary.title : [primary.title, (prefersWeek ? codexWeekly : codexFiveHour).title].join('\n'),
     updatedAt: Math.max(codexFresh ? codex.updatedAt : 0, geminiFresh ? gemini.updatedAt : 0) || null,
     stale: !codexAvailable && !geminiAvailable, codexAvailable, geminiAvailable,
     nextChange: deadline.length ? Math.min(...deadline) : null
@@ -392,7 +406,7 @@ function installUsageBadge(presentQuota, VERSION) {
     #codex-usage-badge .gemini-name { font-size: 8px; line-height: 10px; font-weight: 600; }
     #codex-usage-badge .codex-summary { box-sizing: border-box; width: 100%; margin-top: 2px; padding-top: 4px; border-top: 1px solid var(--usage-border); display: flex; flex-direction: column; align-items: center; gap: 2px; }
     #codex-usage-badge .codex-number { font-size: 10.5px; line-height: 12px; font-weight: 650; letter-spacing: -.2px; white-space: nowrap; }
-    #codex-usage-badge .codex-label { color: var(--usage-label); font-size: 8px; line-height: 9px; white-space: nowrap; }
+    #codex-usage-badge .codex-label { color: var(--usage-label); font-size: 7px; line-height: 9px; white-space: nowrap; }
     #codex-usage-badge .usage-secondary {
       --usage-color: var(--usage-normal-color); --usage-soft: var(--usage-normal-soft);
       --usage-ring-track: var(--usage-normal-track); --usage-glow: var(--usage-normal-glow);
@@ -443,13 +457,19 @@ function installUsageBadge(presentQuota, VERSION) {
       mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 0Q13 10.8 24 12Q13 13.2 12 24Q10.8 13.2 0 12Q10.8 10.8 12 0Z'/%3E%3C/svg%3E") center/contain no-repeat;
     }
     #codex-usage-badge .gemini-footer-row {
-      display: grid; grid-template-columns: 1.5em clamp(22px, 14.4cqw, 49px) 4ch;
+      display: grid; grid-template-columns: 1.5em clamp(22px, 14.4cqw, 49px) 5ch;
       column-gap: 3px; align-items: center;
     }
     #codex-usage-badge .gemini-bar { height: 4px; background: color-mix(in srgb, currentColor 10%, transparent); border-radius: 4px; overflow: hidden; }
     #codex-usage-badge .gemini-fill { display: block; height: 100%; border-radius: inherit; background: #7babfa; }
     #codex-usage-badge [data-window="weekly"] .gemini-fill { background: #c09af0; }
-    #codex-usage-badge .gemini-percent { text-align: end; }
+    #codex-usage-badge .gemini-percent { text-align: end; white-space: nowrap; }
+    #codex-usage-badge .gemini-footer-row[data-tone="danger"] .gemini-fill { background: var(--usage-danger-color); }
+    #codex-usage-badge .gemini-footer-row[data-tone="danger"] .gemini-percent { color: var(--usage-danger-color); }
+    #codex-usage-badge .gemini-footer-row[data-tone="warning"] .gemini-fill { background: var(--usage-warning-color); }
+    #codex-usage-badge .gemini-footer-row[data-tone="warning"] .gemini-percent { color: var(--usage-warning-color); }
+    #codex-usage-badge .gemini-ring[data-tone="danger"] .gemini-value { stroke: var(--usage-danger-color); }
+    #codex-usage-badge .gemini-ring[data-tone="warning"] .gemini-value { stroke: var(--usage-warning-color); }
     #codex-usage-tooltip {
       box-sizing: border-box; position: fixed; z-index: 2147483000;
       max-width: min(340px, calc(100vw - 16px)); padding: 10px 12px;
@@ -487,7 +507,8 @@ function installUsageBadge(presentQuota, VERSION) {
     freshnessTimer = null;
     if (disposed) return;
     value = presentQuota(model);
-    const key = JSON.stringify([value.mode, value.title, value.percent, value.codexLabel, value.geminiQuota?.updatedLabel]);
+    const key = JSON.stringify([value.mode, value.title, value.percent, value.codexLabel, value.geminiQuota?.updatedLabel,
+      value.geminiQuota?.fiveHour.percent, value.geminiQuota?.weekly.percent, value.rings?.map(ring => ring.percent)]);
     if (renderKey !== key) {
       renderKey = key;
       render();
@@ -526,8 +547,8 @@ function installUsageBadge(presentQuota, VERSION) {
     hoverTimer = setTimeout(showTooltip, 350);
   }
   function renderMeter(element, meter, accessible = true) {
-    const percent = Number.isFinite(meter.percent) ? Math.max(0, Math.min(100, Math.round(meter.percent))) : null;
-    const number = percent === null ? '—' : `${percent}%`;
+    const percent = Number.isFinite(meter.percent) ? Math.max(0, Math.min(100, meter.percent)) : null;
+    const number = meter.digits ?? '—';
     element.dataset.tone = meter.tone;
     if (element.querySelector('.usage-window').textContent !== meter.label) element.querySelector('.usage-window').textContent = meter.label;
     if (element.querySelector('.usage-number').textContent !== number) element.querySelector('.usage-number').textContent = number;
@@ -547,8 +568,9 @@ function installUsageBadge(presentQuota, VERSION) {
   }
   function renderGeminiWindow(key, selector, label) {
     const meter = value.geminiQuota?.[key] ?? { percent: null, title: `${label}：暂不可用` };
-    const percent = Number.isFinite(meter.percent) ? Math.max(0, Math.min(100, Math.round(meter.percent))) : null;
+    const percent = Number.isFinite(meter.percent) ? Math.max(0, Math.min(100, meter.percent)) : null;
     const meterElement = combinedPanel.querySelector(selector);
+    meterElement.dataset.tone = meter.tone;
     const ring = meterElement.querySelector('.gemini-value');
     ring.style.strokeDashoffset = String(100 - (percent ?? 0));
     ring.style.opacity = percent !== null && percent > 0 ? '1' : '0';
@@ -563,11 +585,13 @@ function installUsageBadge(presentQuota, VERSION) {
   function renderCombined() {
     renderGeminiWindow('fiveHour', '.gemini-ring-five-hour', 'Gemini 5h额度');
     renderGeminiWindow('weekly', '.gemini-ring-weekly', 'Gemini 周额度');
-    const percent = Number.isFinite(value.percent) ? Math.max(0, Math.min(100, Math.round(value.percent))) : null;
-    const number = percent === null ? '—' : `${percent}%`;
+    const percent = Number.isFinite(value.percent) ? Math.max(0, Math.min(100, value.percent)) : null;
+    const number = value.digits ?? '—';
     const codexSummary = combinedPanel.querySelector('.codex-summary');
     if (codexSummary.querySelector('.codex-number').textContent !== number) codexSummary.querySelector('.codex-number').textContent = number;
     const label = value.codexLabel ?? (value.windowLabel === '周' ? 'Codex 周' : 'Codex 5h');
+    const caption = codexSummary.querySelector('.codex-label');
+    if (caption.textContent !== label) caption.textContent = label;
     codexSummary.setAttribute('role', 'meter');
     codexSummary.setAttribute('aria-label', label);
     codexSummary.setAttribute('aria-valuemin', '0'); codexSummary.setAttribute('aria-valuemax', '100');
@@ -587,9 +611,10 @@ function installUsageBadge(presentQuota, VERSION) {
       for (const { key, row, fill, number } of footerRows) {
         const meter = value.geminiQuota?.[key];
         const valid = Number.isFinite(meter?.percent);
-        const percent = valid ? Math.round(meter.percent) : null;
+        const percent = valid ? meter.percent : null;
         const title = meter?.title ?? row.getAttribute('aria-label') + '：暂不可用';
-        const text = valid ? percent + '%' : '—';
+        const text = valid ? meter.digits : '—';
+        row.dataset.tone = meter?.tone ?? 'muted';
         if (number.textContent !== text) number.textContent = text;
         fill.style.width = (percent ?? 0) + '%';
         if (valid) row.setAttribute('aria-valuenow', String(percent));
@@ -608,7 +633,7 @@ function installUsageBadge(presentQuota, VERSION) {
     }
     const combined = value.mode === 'combined' && !!value.geminiQuota;
     const dual = value.mode === 'dual' && value.rings?.length === 2;
-    const percent = Number.isFinite(value.percent) ? Math.max(0, Math.min(100, Math.round(value.percent))) : null;
+    const percent = Number.isFinite(value.percent) ? Math.max(0, Math.min(100, value.percent)) : null;
     badge.dataset.mode = combined ? 'combined' : dual ? 'dual' : 'single';
     badge.dataset.tone = dual ? value.rings[0].tone : value.tone;
     primaryMeter.hidden = combined;

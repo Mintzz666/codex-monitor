@@ -249,8 +249,8 @@ function createBadgeRuntime(height = 270, clock) {
 const codexPlus = {
   rateLimits: {
     limitId: 'codex', planType: 'plus',
-    primary: { usedPercent: 64, windowDurationMins: 300, resetsAt: 1_800_000_000 },
-    secondary: { usedPercent: 27, windowDurationMins: 10080, resetsAt: 1_800_000_000 }
+    primary: { usedPercent: 64, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 86_400 },
+    secondary: { usedPercent: 27, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 86_400 }
   }
 };
 
@@ -317,7 +317,7 @@ test('combined pill keeps footer placement and accessibility through an independ
   assert.deepEqual(runtime.badge.querySelectorAll('[role="meter"]').map(element => element.getAttribute('aria-valuenow')), ['91', '62', '73']);
   assert.deepEqual(runtime.badge.querySelectorAll('.gemini-value').map(element => element.style.strokeDashoffset), ['9', '38']);
   assert.equal(runtime.badge.querySelector('.codex-number').textContent, '73%');
-  assert.equal(runtime.badge.querySelector('.codex-label').textContent, 'Codex');
+  assert.equal(runtime.badge.querySelector('.codex-label').textContent, 'Codex 周');
   assert.match(runtime.badge.querySelector('.usage-combined').innerHTML, /codex-label[\s\S]*codex-number/);
 
   runtime.badge.dispatch('focus');
@@ -396,6 +396,14 @@ test('expanded footer shows reset cards on hover, drops stale details and surviv
   const readings = () => rows.map(row => row.querySelector('.gemini-percent').textContent);
   assert.deepEqual(rows.map(row => row.dataset.window), ['fiveHour', 'weekly']);
   assert.deepEqual(readings(), ['0%', '100%']);
+  const small = agent.formatRateLimits({ ...codexPlus, geminiQuota: {
+    fiveHour: { remainingPercent: 0.03 }, weekly: { remainingPercent: 9.86 }, fetchedAt: Date.now()
+  } });
+  api.update(small.model);
+  assert.deepEqual(readings(), ['<0.1%', '9.9%']);
+  assert.deepEqual(rows.map(row => row.getAttribute('aria-valuenow')), ['0.03', '9.86']);
+  assert.deepEqual(rows.map(row => row.dataset.tone), ['danger', 'danger']);
+  api.update(data.model);
   assert.deepEqual(rows.map(row => row.querySelector('.gemini-fill').style.width), ['0%', '100%']);
   assert.equal(badge.getAttribute('aria-label'), 'Gemini 剩余额度');
   assert.equal(badge.querySelector('.usage-primary').hidden, true);
@@ -466,7 +474,9 @@ test('renderer hides each reset and expiry without receiving another bridge upda
   assert.equal(geminiWeek.getAttribute('aria-valuenow'), '62');
 
   clock.advance(2000);
-  assert.equal(codex.getAttribute('aria-valuenow'), null);
+  assert.equal(codex.getAttribute('aria-valuenow'), '73');
+  assert.equal(codex.getAttribute('aria-label'), 'Codex 周');
+  assert.equal(codex.querySelector('.codex-label').textContent, 'Codex 周');
   assert.match(codex.getAttribute('aria-valuetext'), /等待核实/);
   assert.doesNotMatch(codex.getAttribute('aria-valuetext'), /36%/);
   assert.equal(geminiWeek.getAttribute('aria-valuenow'), '62');
@@ -586,4 +596,22 @@ test('thread markers give unknown and real zero distinct states and expire witho
   assert.equal(marker.dataset.level, '0');
   api.destroy();
   runtime.window.__codexUsageBadge.destroy();
+});
+
+test('fractional quota stays distinct from empty, full, unavailable and the low threshold', () => {
+  for (const [remainingPercent, text] of [[0, '0%'], [0.03, '<0.1%'], [3.25, '3.2%'], [9.86, '9.9%'],
+    [9.99, '9.9%'], [10, '10%'], [99.8, '>99%'], [100, '100%']]) {
+    const meter = agent.formatRateLimits({ geminiQuota: { weekly: { remainingPercent }, fetchedAt: Date.now() } }).geminiQuota.weekly;
+    assert.equal(meter.percent, remainingPercent);
+    assert.equal(meter.digits, text);
+    assert.ok(meter.title.includes(text));
+  }
+  const rateLimits = { ...codexPlus.rateLimits, planType: 'pro',
+    primary: { ...codexPlus.rateLimits.primary, usedPercent: 99.97 },
+    secondary: { ...codexPlus.rateLimits.secondary, resetsAt: 1 } };
+  const fallback = agent.formatRateLimits({ rateLimits });
+  assert.equal(fallback.digits, '<0.1%');
+  assert.equal(fallback.codexLabel, 'Codex 5h');
+  rateLimits.primary.usedPercent = 124;
+  assert.equal(agent.formatRateLimits({ rateLimits }).digits, '—');
 });
