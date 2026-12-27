@@ -29,11 +29,15 @@ one place. No separate Badge installation is required.
 <p align="center"><img src="docs/images/usage-popover-en.png" width="372" alt="Codex Monitor English menu preview with example usage values" /></p>
 <p align="center"><sub>Preview with example usage values. The app supports English and Simplified Chinese.</sub></p>
 
-## 1.8.0 candidate
+## Changes in 1.8.1
 
-The local candidate adds independent balances, recent usage trends, a depletion
-range, a one-window Persistent budget, opt-in alerts and a handoff summary.
-Singapore time is the default. See [usage and limitations](docs/release-notes/v1.8.0.md).
+The default menu bar shows Codex and Gemini weekly balances side by side.
+Open the menu for five-hour readings and reset times. The large widget shows
+**Pending** when today's token total is missing. Only reported zeros appear as 0.
+
+Track recent usage, estimate when a window might run out, set a Persistent budget,
+opt in to alerts or copy a handoff summary. Singapore time is the default.
+[Release notes](docs/release-notes/v1.8.1.md) · [Budget guide](docs/release-notes/v1.8.0.md)
 
 ## Changes in 1.7.1
 

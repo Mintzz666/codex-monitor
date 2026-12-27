@@ -61,7 +61,14 @@ the legacy mirror, even when empty. If that entry is absent, Monitor accepts
 the legacy Codex response, including older replies without a product ID.
 Other products cannot supply a missing window. The weekly interval closest
 to seven days wins among valid windows in the six-to-eight-day range.
-A five-hour-only reply remains usable. When a previously reported reset time
+A five-hour-only reply remains usable in the overview. Dual menu bar slots are
+weekly only, with a dash for a missing or expired week. The widget receives
+only reported nonnegative daily counts for the last seven calendar days.
+A versioned snapshot distinguishes explicit zeros from old cached zeros
+that may have been inserted for a missing date. Token charts leave gaps
+for missing dates and reevaluate today at midnight in the selected time zone.
+
+When a previously reported reset time
 disappears, the last known boundary still retires that window. No forecast
 is based on a carried-forward reset date. The menu normally polls Codex 60 seconds after a successful read, and
 sooner near an upcoming reset. A failed attempt backs off for 15, 30, then
