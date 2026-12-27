@@ -85,8 +85,20 @@ enum MonitorChecks {
     let store = SharedUsageStore(directoryURL: directory)
     let redacted = store.widgetSnapshot(after: duo)
     try expect(
-      redacted?.accountFingerprint == nil && redacted?.rateLimitsJSON == nil
-        && store.widgetSnapshot(after: nil)?.isCached == true, "小组件无私有元数据且离线标为缓存")
+      redacted == item.withoutQuotaMetadata() && store.load() == nil,
+      "小组件实时读数不含私有元数据且不留第二份副本")
+    let group = SharedUsageStore(directoryURL: directory.appendingPathComponent("shared"))
+    try group.save(item)
+    let historic = store.widgetSnapshot(after: nil, shared: group)
+    try expect(
+      historic == item.withoutQuotaMetadata(cached: true)
+        && QuotaMeter.codex(historic).allSatisfy { $0.current(at: end) == nil },
+      "离线共享记录仍可读，但所有窗口都不能作为当前余额")
+    try store.save(item.withoutQuotaMetadata())
+    try group.clear()
+    try expect(
+      store.widgetSnapshot(after: nil, shared: group) == nil && store.load() == nil,
+      "切号期间失联时，移除旧版私有副本且不恢复旧账号")
     let onlyGemini = LocalUsageSnapshotPayload(
       snapshot: nil, languageCode: "en", geminiQuota: gemini)
     try expect(

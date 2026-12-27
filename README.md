@@ -26,7 +26,7 @@ one place. No separate Badge installation is required.
 |---|---|---|
 | Codex and Gemini quota, reset times, and public reset radar | Dual balances and recent Codex Token activity in WidgetKit | Quota badge, folder colors, Recent thread matching and Token shades |
 
-<p align="center"><img src="docs/images/usage-popover-en.png" width="344" alt="Codex Monitor English menu preview with example usage values" /></p>
+<p align="center"><img src="docs/images/usage-popover-en.png" width="372" alt="Codex Monitor English menu preview with example usage values" /></p>
 <p align="center"><sub>Preview with example usage values. The app supports English and Simplified Chinese.</sub></p>
 
 ## 1.8.0 candidate

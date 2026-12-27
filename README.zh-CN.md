@@ -40,7 +40,7 @@
 |---|---|---|
 | Codex 和 Gemini 剩余额度、重置时间和公开重置雷达 | WidgetKit 显示双订阅余额与近期 Codex Token 用量 | 额度徽章、文件夹颜色继承、Recent 会话匹配与 Token 色阶 |
 
-<p align="center"><img src="docs/images/usage-popover.png" width="344" alt="Codex Monitor 中文菜单示意图，使用演示用量数据" /></p>
+<p align="center"><img src="docs/images/usage-popover.png" width="372" alt="Codex Monitor 中文菜单示意图，使用演示用量数据" /></p>
 <p align="center"><sub>用量为演示数据。应用支持简体中文和 English。</sub></p>
 
 ## 侧边栏颜色：项目与会话一眼对应
