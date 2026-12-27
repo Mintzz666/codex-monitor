@@ -71,3 +71,22 @@ If a Codex response shape changes:
 
 Never commit provisioning profiles, Apple Team IDs, or personal bundle
 identifiers.
+
+## Check a branch before sharing
+
+In a full clone, use a trusted copy of the checker. Verify the upstream tip
+independently and set UPSTREAM to its exact commit ID. Choose one of these
+commands. The first covers the branch alone. The second includes one local
+tag named by TAG. Repeat the tag option for each intended tag.
+
+    python3 Scripts/verify_publish_range.py --base "$UPSTREAM" --no-tags
+    python3 Scripts/verify_publish_range.py --base "$UPSTREAM" --tag "$TAG"
+
+This offline check reads commit identities and messages, file versions introduced
+in the range (including intermediate commits), and the specified tags. It accepts
+only a fast-forward range and tags directly on the audited tip. It never sends
+data or installs hooks. Use only the exact object IDs in the successful receipt.\nAfter any edits, recheck the outgoing objects and names.
+Use GitHub noreply identities and verify the identity of any external tool that
+creates additional commits. The check cannot examine objects a server creates
+later. It uses known patterns and does not replace a manual review of private
+content, binary assets, or earlier history. Run the public release check too.

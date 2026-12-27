@@ -53,7 +53,7 @@ FORBIDDEN_NAMES = {
     "id_rsa",
 }
 FORBIDDEN_PATTERNS = {
-    "absolute macOS user path": re.compile(rb"/Users/[A-Za-z0-9._-]+/"),
+    "absolute macOS user path": re.compile(rb"/Users[/][A-Za-z0-9._ \x80-\xff-]{1,255}/"),
     "private workspace path": re.compile(rb"/opt[/]workspace"),
     "OpenAI-style secret": re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b"),
     "GitHub token": re.compile(rb"\bgh[opusr]_[A-Za-z0-9]{16,}\b"),
@@ -62,7 +62,7 @@ FORBIDDEN_PATTERNS = {
     "personal bundle marker": re.compile(
         rb"(?:com|group\.com)\.mintzz", re.IGNORECASE
     ),
-    "personal email marker": re.compile(rb"[\w.+-]+@(?:gmail|icloud|outlook|qq|163)\.com\b", re.I),
+    "personal email marker": re.compile(rb"(?<![\w.+-])[\w.+-]+@(?:gmail|icloud|outlook|qq|163)\.com\b", re.I),
     "Supabase secret": re.compile(rb"sb_secret_[a-zA-Z0-9_-]{20,}"),
     "GitHub fine-grained token": re.compile(rb"github_pat_[a-zA-Z0-9_]{30,}"),
     "chat attachment path": re.compile(rb"(?:wxid[_]|xwechat[_]files)"),
