@@ -3,14 +3,13 @@ import CodexUsageCore
 import CodexUsageShared
 
 enum MonitorPage: String, CaseIterable {
-  case overview, trends, budget, preferences, alerts, radar
-  var primary: Bool { self == .overview || self == .trends || self == .budget }
+  case overview, trends, preferences, alerts, radar
+  var primary: Bool { self == .overview || self == .trends }
 
   func title(_ language: AppLanguage) -> String {
     switch self {
     case .overview: return language.choose("概览", "Overview")
     case .trends: return language.choose("趋势", "Trends")
-    case .budget: return language.choose("预算", "Budget")
     case .preferences: return language.choose("设置", "Settings")
     case .alerts: return language.choose("智能提醒", "Alerts")
     case .radar: return language.choose("重置雷达", "Reset radar")
@@ -102,7 +101,7 @@ enum GeminiReader {
     bundleIdentifier: String, appPID: Int32, appLaunchDate: Date?, hubGeneration: String?
   ) -> GeminiSource {
     // A successful quota without a verified process generation is useful for
-    // display, but cannot safely continue a previous observation or plan.
+    // display, but cannot safely continue a previous observation series.
     let hub = hubGeneration.map { "hub-\($0)" } ?? "unverified-hub-\(UUID())"
     return GeminiSource(
       name: bundleIdentifier == antigravity ? "Antigravity" : "Gemini Mac",
@@ -142,8 +141,7 @@ enum ProviderPolicy {
   }
 
   static func salient(_ meters: [QuotaMeter], at now: Date) -> QuotaMeter? {
-    // The compact and budget modes can follow the lowest current balance.
-    // The dual status item uses fixed weekly slots instead.
+    // The compact mode follows the lowest current balance.
     let valid = meters.filter { $0.current(at: now) != nil }
     return valid.min { ($0.remaining ?? 101) < ($1.remaining ?? 101) } ?? meters.first
   }
@@ -158,15 +156,5 @@ extension QuotaMeter {
 
   func name(_ language: AppLanguage) -> String {
     provider.rawValue + " · " + label(language)
-  }
-}
-
-extension BudgetPlan {
-  func meterLabel(_ language: AppLanguage) -> String {
-    let minutes = key.window == "weekly" ? 10_080 : Int(key.window.dropLast()) ?? 0
-    return QuotaMeter(
-      QuotaProvider(rawValue: key.service) ?? .codex, minutes: minutes,
-      remaining: nil, observedAt: nil, resetsAt: nil
-    ).name(language)
   }
 }

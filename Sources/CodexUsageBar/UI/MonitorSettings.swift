@@ -81,14 +81,14 @@ extension UsageMenuView {
         }.buttonStyle(.plain)
         Divider()
         GeminiSessionControl(model: viewModel)
+        Divider()
+        QuotaHistoryControl(model: viewModel)
       }.monitorPanel()
       if viewModel.storageIssue {
         Text(language.choose("本机记录暂时无法保存，退出后可能丢失。", "Local history may be lost on quit."))
           .noteText()
       }
       HStack {
-        Text(language.choose("趋势只保留近 3 小时的本机观测。", "Trends use the last 3 hours on this Mac."))
-          .noteText()
         Spacer()
         Link("v\(Self.version) ↗", destination: Self.releaseURL).font(.caption)
       }.padding(.horizontal, 3)
@@ -114,7 +114,8 @@ extension UsageMenuView {
       )
     case .monitor:
       return language.choose(
-        "跟随预算窗口，显示余额及近期每小时消耗的百分点。", "Follows your budget with balance and recent pace in pp/h.")
+        "跟随趋势页选中的额度窗口，显示余额及近期每小时消耗的百分点。",
+        "Shows the balance and recent pace in pp/h for the window selected in Trends.")
     }
   }
 
@@ -161,16 +162,18 @@ extension UsageMenuView {
         }
         Divider()
         ForEach(BudgetAlertKind.allCases, id: \.self) { kind in
-          Toggle(
-            kind.title(language),
-            isOn: Binding(
-              get: { viewModel.alertSettings.enabled.contains(kind) },
-              set: { enabled in
-                var options = viewModel.alertSettings
-                if enabled { options.enabled.insert(kind) } else { options.enabled.remove(kind) }
-                viewModel.setAlertSettings(options)
-              })
-          ).toggleStyle(.checkbox).controlSize(.small)
+          if let title = kind.title(language) {
+            Toggle(
+              title,
+              isOn: Binding(
+                get: { viewModel.alertSettings.enabled.contains(kind) },
+                set: { enabled in
+                  var options = viewModel.alertSettings
+                  if enabled { options.enabled.insert(kind) } else { options.enabled.remove(kind) }
+                  viewModel.setAlertSettings(options)
+                })
+            ).toggleStyle(.checkbox).controlSize(.small)
+          }
         }
       }.monitorPanel()
       if !viewModel.alertHistory.isEmpty {
@@ -259,8 +262,8 @@ extension UsageMenuView {
         }
         Text(
           language.choose(
-            "来自社区的实验性预测，不代表账号重置，也不参与预算计算。",
-            "Experimental estimates. Personal resets and budgets use only account readings.")
+            "这是社区的实验性预测。个人额度重置以账号读数为准。",
+            "Experimental community forecast. Account readings confirm personal resets.")
         ).noteText()
         Link("codex-reset.com ↗", destination: ResetRadarClient.sourceURL).font(.caption)
       }.monitorPanel()
@@ -279,6 +282,44 @@ extension UsageMenuView {
     case "high": return language.choose("高置信度", "High confidence")
     case "medium", "moderate": return language.choose("中等置信度", "Moderate confidence")
     default: return language.choose("低置信度", "Low confidence")
+    }
+  }
+}
+
+private struct QuotaHistoryControl: View {
+  @ObservedObject var model: UsageViewModel
+  @ViewState private var confirming = false
+
+  var body: some View {
+    let l = model.displayLanguage
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text(l.choose("额度趋势历史", "Quota trend history"))
+        Spacer()
+        Button(l.choose("清除历史", "Clear history")) { confirming = true }
+          .controlSize(.small)
+          .accessibilityIdentifier("clear-quota-history")
+      }
+      Text(
+        l.choose(
+          "Codex 趋势在本机保留最多 7 天，Gemini 仅保留本次运行的记录。",
+          "This Mac keeps up to 7 days of Codex trends. Gemini trends cover the current session.")
+      ).noteText()
+      if confirming {
+        Text(
+          l.choose(
+            "清除 Codex 和 Gemini 的趋势图历史后，近期速度和耗尽估算仍使用现有短期数据。",
+            "Clears Codex and Gemini chart history. Pace and depletion estimates retain their recent readings."
+          )
+        ).noteText()
+        HStack {
+          Button(l.choose("取消", "Cancel")) { confirming = false }
+          Button(l.choose("确认清除", "Clear"), role: .destructive) {
+            model.clearQuotaHistory()
+            confirming = false
+          }.accessibilityIdentifier("confirm-clear-quota-history")
+        }.controlSize(.small)
+      }
     }
   }
 }
@@ -302,8 +343,6 @@ private struct GeminiSessionControl: View {
           "Clear readings after switching Google accounts in the same client.")
       ).noteText()
       if confirming {
-        Text(l.choose("这也会结束当前 Gemini 预算。", "This also ends any active Gemini budget.")).font(
-          .caption)
         HStack {
           Button(l.choose("取消", "Cancel")) { confirming = false }
           Button(l.choose("确认清空", "Confirm"), role: .destructive) {
@@ -444,7 +483,8 @@ struct WallpaperSettingsSection: View {
       }
     }
     .fileImporter(
-      isPresented: $choosingImage, allowedContentTypes: [.image], onCompletion: model.selectImage)
+      isPresented: $choosingImage, allowedContentTypes: [.image], onCompletion: model.selectImage
+    )
     .onAppear { model.reload() }
   }
 
@@ -483,7 +523,8 @@ struct WallpaperSettingsSection: View {
     case .missingPreset:
       return language.choose("应用中缺少《杏花》预设。", "The Almond Blossom preset is missing.")
     case .missingCustomImage:
-      return language.choose("自选图片已缺失，请重新选择。", "The custom image is missing. Choose an image again.")
+      return language.choose(
+        "自选图片已缺失，请重新选择。", "The custom image is missing. Choose an image again.")
     }
   }
 }

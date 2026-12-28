@@ -1,5 +1,18 @@
 import Foundation
 
+public enum QuotaHistoryRange: String, CaseIterable, Identifiable, Sendable {
+  case sinceReset, sixHours, sevenDays
+
+  public var id: Self { self }
+
+  public var maximumLookback: TimeInterval {
+    switch self {
+    case .sixHours: return 6 * 3600
+    case .sinceReset, .sevenDays: return 7 * 24 * 3600
+    }
+  }
+}
+
 public struct BudgetKey: Codable, Hashable, Sendable {
   public let service: String
   public let identity: String

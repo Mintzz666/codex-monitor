@@ -23,7 +23,7 @@ for module in CodexUsageCore CodexUsageShared; do
 done
 appFiles=()
 while IFS= read -r f; do appFiles+=("$f"); done < <(
-  find Sources/CodexUsageBar -name '*.swift' ! -name 'CodexUsageBarApp.swift' ! -name 'MenuBarLabel.swift' | sort
+  find Sources/CodexUsageBar -name '*.swift' ! -name 'CodexUsageBarApp.swift' | sort
 )
 /usr/bin/swiftc "${compile[@]}" -D MONITOR_NATIVE_TEST -o "$work/checks" \
   Tests/MonitorAppChecks.swift Sources/CodexUsageWidget/*.swift "${appFiles[@]}" \

@@ -8,19 +8,15 @@ struct UsageMenuView: View {
   static let releaseURL = URL(string: "https://github.com/Mintzz666/codex-monitor/releases/latest")!
   static let version =
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-    ?? ProcessInfo.processInfo.environment["CODEX_USAGE_BAR_DOCUMENTATION_VERSION"] ?? "1.8.2"
+    ?? ProcessInfo.processInfo.environment["CODEX_USAGE_BAR_DOCUMENTATION_VERSION"] ?? "1.8.3"
 
   @ObservedObject var viewModel: UsageViewModel
   @ObservedObject var badgeIntegrationModel: BadgeIntegrationViewModel
   @Binding var language: AppLanguage
-  @Environment(\.colorScheme) private var scheme
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       header
-      if viewModel.page.primary {
-        segmented
-      }
       if let notice = viewModel.notice {
         HStack {
           Text(notice).font(.caption).fixedSize(horizontal: false, vertical: true)
@@ -33,14 +29,13 @@ struct UsageMenuView: View {
       switch viewModel.page {
       case .overview: overview
       case .trends: TrendsPane(model: viewModel)
-      case .budget: BudgetPane(model: viewModel)
       case .preferences: preferences
       case .alerts: alerts
       case .radar: radar
       }
       footer
     }
-    .padding(.horizontal, 15)
+    .padding(.horizontal, 16)
     .padding(.vertical, 14)
     .frame(width: Self.width, alignment: .topLeading)
     .environment(\.locale, language.locale)
@@ -51,21 +46,14 @@ struct UsageMenuView: View {
   private var header: some View {
     HStack(spacing: 7) {
       if viewModel.page.primary {
-        Text("Codex Monitor")
-          .font(.system(size: 16, weight: .bold))
-          .accessibilityAddTraits(.isHeader)
+        segmented.fixedSize().accessibilityLabel("Codex Monitor")
       } else {
         iconButton("chevron.left", language.choose("返回", "Back")) { viewModel.page = .overview }
         Text(viewModel.page.title(language)).font(.headline).accessibilityAddTraits(.isHeader)
       }
-      Text(viewModel.clock.label(language))
-        .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 6).padding(.vertical, 3)
-        .background(.secondary.opacity(0.11), in: Capsule())
       Spacer(minLength: 2)
       if viewModel.isRefreshing || viewModel.isGeminiRefreshing {
-        ProgressView().controlSize(.small).frame(width: 23, height: 22)
+        ProgressView().controlSize(.small).frame(width: 24, height: 24)
           .accessibilityLabel(language.text(.refreshing))
       } else {
         iconButton("arrow.clockwise", language.text(.refreshNow)) {
@@ -91,60 +79,30 @@ struct UsageMenuView: View {
   }
 
   private var segmented: some View {
-    HStack(spacing: 2) {
-      ForEach([MonitorPage.overview, .trends, .budget], id: \.self) { page in
-        let active = viewModel.page == page
-        Button {
-          viewModel.page = page
+    Picker(
+      language.choose("页面", "Page"),
+      selection: Binding(
+        get: { viewModel.page },
+        set: {
+          viewModel.page = $0
           viewModel.notice = nil
-        } label: {
-          Text(page.title(language))
-            .font(.system(size: 12, weight: active ? .semibold : .medium))
-            .foregroundStyle(active ? Color.primary : .secondary)
-            .frame(maxWidth: .infinity, minHeight: 25)
-            .background {
-              if active {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                  .fill(scheme == .light ? Color.white : Color.white.opacity(0.16))
-                  .shadow(color: .black.opacity(0.09), radius: 1, y: 1)
-              }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(active ? .isSelected : [])
-        .accessibilityIdentifier("page-" + page.rawValue)
+        })
+    ) {
+      ForEach([MonitorPage.overview, .trends], id: \.self) { page in
+        Text(page.title(language)).tag(page)
+          .accessibilityIdentifier("page-" + page.rawValue)
       }
     }
-    .padding(3)
-    .background(
-      .secondary.opacity(0.115), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    .labelsHidden().pickerStyle(.segmented)
+    .accessibilityIdentifier("monitor-page")
   }
 
   private var overview: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 12) {
       service(.codex, meters: viewModel.codexMeters)
+      Divider()
       service(.gemini, meters: viewModel.geminiMeters)
-      if let plan = viewModel.ledger.plan,
-        let progress = viewModel.ledger.planReport(at: viewModel.now)?.plan
-      {
-        Button {
-          viewModel.page = .budget
-        } label: {
-          HStack(spacing: 8) {
-            Image(systemName: "timer").foregroundStyle(.tint)
-            VStack(alignment: .leading, spacing: 3) {
-              Text(plan.meterLabel(language) + " · " + progress.status.title(language))
-                .font(.system(size: 12, weight: .semibold))
-              Text(planHint(plan, progress))
-                .font(.caption).foregroundStyle(
-                  progress.risk == .pacingTooFast ? Color.orange : Color.secondary)
-            }
-            Spacer()
-            chevron
-          }.monitorPanel()
-        }.buttonStyle(.plain)
-      }
+      Divider()
       Button {
         viewModel.page = .radar
       } label: {
@@ -156,7 +114,7 @@ struct UsageMenuView: View {
           chevron
         }
         .font(.system(size: 12, weight: .medium))
-        .padding(.horizontal, 4).padding(.top, 1)
+        .frame(minHeight: 18)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain).accessibilityIdentifier("show-radar")
@@ -180,16 +138,6 @@ struct UsageMenuView: View {
     return count
   }
 
-  private func planHint(_ plan: BudgetPlan, _ progress: BudgetPlanProgress) -> String {
-    let finish = viewModel.clock.stamp(progress.targetAt, relativeTo: viewModel.now)
-    let reserve = QuotaFormat.percent(plan.reservePercent)
-    if progress.risk == .pacingTooFast {
-      return language.choose(
-        "消耗偏快 · \(finish) 前保留 \(reserve)", "High pace · keep \(reserve) until \(finish)")
-    }
-    return language.choose("目标 \(finish) · 保留 \(reserve)", "Target \(finish) · reserve \(reserve)")
-  }
-
   private func service(_ provider: QuotaProvider, meters: [QuotaMeter]) -> some View {
     let codex = provider == .codex
     let date = codex ? viewModel.lastUpdated : viewModel.geminiQuota?.fetchedAt
@@ -198,12 +146,13 @@ struct UsageMenuView: View {
     let source = codex ? "app-server" : viewModel.geminiSource?.name
     return VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 6) {
-        Image(systemName: codex ? "terminal.fill" : "sparkles")
+        Image(systemName: codex ? "terminal" : "sparkles")
           .font(.system(size: codex ? 14 : 16, weight: .semibold))
-          .foregroundStyle(codex ? Color.primary : MonitorPalette.gemini)
+          .foregroundStyle(codex ? MonitorPalette.codex : MonitorPalette.gemini)
+          .frame(width: 18, height: 18)
         Text(provider.rawValue).font(.system(size: 14, weight: .semibold))
         if let source {
-          Text(source).font(.system(size: 10)).foregroundStyle(.secondary)
+          Text(source).font(.caption).foregroundStyle(.secondary)
             .lineLimit(1).minimumScaleFactor(0.8)
         }
         Spacer(minLength: 2)
@@ -242,7 +191,7 @@ struct UsageMenuView: View {
             .font(.caption).foregroundStyle(.secondary)
         }
       }
-    }.monitorPanel()
+    }.frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private func emptyMessage(_ provider: QuotaProvider, pending: Bool) -> String {
@@ -274,7 +223,8 @@ struct UsageMenuView: View {
     VStack(spacing: 10) {
       Divider()
       HStack(spacing: 10) {
-        Text(language.choose("账号共享 · 本机观测", "Account totals · local readings"))
+        Text(viewModel.clock.label(language) + language.choose(" · 本机观测", " · Local readings"))
+          .help(language.choose("额度由账号下的设备共享", "Quota is shared across devices"))
           .font(.system(size: 11))
           .lineLimit(1).minimumScaleFactor(0.8)
           .foregroundStyle(.secondary)
@@ -315,8 +265,33 @@ struct UsageMenuView: View {
       Image(systemName: icon)
         .font(.system(size: 13, weight: .medium))
         .foregroundStyle(.secondary)
-        .frame(width: 23, height: 22)
+        .frame(width: 24, height: 24)
         .contentShape(Rectangle())
     }.buttonStyle(.plain).help(label).accessibilityLabel(label)
   }
+}
+
+struct MenuViewport: View {
+  let menuContent: UsageMenuView
+  let heightChanged: (CGFloat) -> Void
+
+  var body: some View {
+    // Legacy scrollers steal width from the centered fixed-width content.
+    let measured = menuContent.fixedSize(horizontal: false, vertical: true)
+      .background(
+        GeometryReader { proxy in
+          Color.clear.preference(key: PopoverHeightKey.self, value: proxy.size.height)
+        })
+    ViewThatFits(in: .vertical) {
+      measured
+      ScrollView(.vertical, showsIndicators: false) { measured }
+    }
+    .onPreferenceChange(PopoverHeightKey.self, perform: heightChanged)
+    .frame(width: UsageMenuView.width)
+  }
+}
+
+private struct PopoverHeightKey: PreferenceKey {
+  static var defaultValue: CGFloat = 0
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }

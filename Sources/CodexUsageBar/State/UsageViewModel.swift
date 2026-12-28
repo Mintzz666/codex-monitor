@@ -37,6 +37,7 @@ final class UsageViewModel: ObservableObject {
   @Published private(set) var menuStyle: MenuStyle
   @Published private(set) var radarEnabled: Bool
   @Published var page: MonitorPage = .overview
+  @Published var historyRange: QuotaHistoryRange = .sinceReset
   @Published var selectedMeterID = ""
   @Published var notice: String?
   @Published var previewNow: Date?
@@ -187,6 +188,7 @@ final class UsageViewModel: ObservableObject {
         storageIssue = true
       }
     }
+    ledger.stop()
     restoreCachedSnapshot()
     if let data = languageDefaults.data(forKey: Self.resetRadarStorageKey) {
       resetRadar = try? JSONDecoder().decode(ResetRadarSnapshot.self, from: data)
@@ -346,16 +348,13 @@ final class UsageViewModel: ObservableObject {
   func receiveGemini(_ result: GeminiObservation?) {
     geminiAttempted = true
     if let result {
-      // An unidentifiable hub is display-only. Giving it a new budget
-      // monitor on every refresh would repeat one-time low quota alerts.
+      // An unidentifiable hub is display-only. Binding each response to a new
+      // identity would repeat one-time low quota alerts.
       let generation = result.source.supportsHistory ? result.source.generation : nil
       if generation != ledger.identity(.gemini) {
         alertHistory.removeAll { $0.id.hasPrefix("quota-Gemini-") }
       }
-      if ledger.bind(.gemini, to: generation) {
-        notice = displayLanguage.choose(
-          "Gemini 来源已变化，原计划已结束", "Gemini source changed. Monitoring stopped.")
-      }
+      ledger.bind(.gemini, to: generation)
       geminiSource = result.source
       geminiLimits.begin(result.source.generation)
       geminiQuota = geminiLimits.gemini(result.quota)
@@ -392,9 +391,8 @@ final class UsageViewModel: ObservableObject {
     guard activated, !isStopping else { return }
     let time = Date()
     var deadlines = allMeters.flatMap { $0.deadlines(after: time) }
-    let target = ledger.planReport(at: time)?.plan?.targetAt
     let radarExpiry = radarEnabled ? resetRadar?.forecast.updatedAt.addingTimeInterval(1800.1) : nil
-    deadlines += [target, cards?.expiry, radarExpiry].compactMap { $0 }.filter { $0 > time }
+    deadlines += [cards?.expiry, radarExpiry].compactMap { $0 }.filter { $0 > time }
     guard let nearest = deadlines.min() else { return }
     nextBoundary = Self.after(nearest.timeIntervalSince(time) + 0.04) { [weak self] in
       guard let self else { return }
@@ -452,8 +450,9 @@ final class UsageViewModel: ObservableObject {
     if service == .codex, update.changed { persistLedger() }
     guard notificationsEnabled, !update.events.isEmpty else { return }
     let batch = AlertMessage.make(events: update.events, language: displayLanguage, clock: clock)
+    guard !batch.isEmpty else { return }
     alertHistory = Array((batch + alertHistory).prefix(12))
-    if !isPreview, !notificationIssue, !batch.isEmpty {
+    if !isPreview, !notificationIssue {
       alerts.post(batch) { [weak self] in self?.notificationIssue = true }
     }
   }
@@ -466,38 +465,24 @@ final class UsageViewModel: ObservableObject {
     } catch { storageIssue = true }
   }
 
-  func startPlan(meter: QuotaMeter, target: Date, reserve: Double, mode: BudgetPlanMode) {
-    guard allMeters.contains(meter),
-      ledger.start(
-        for: meter, at: now, target: target,
-        reserve: reserve, mode: mode)
-    else {
-      notice = displayLanguage.choose("读数或截止时间已变化，请重新核对", "Recheck the reading and deadline.")
-      return
-    }
-    notice = nil
-    if meter.provider == .codex { persistLedger() }
-    scheduleBoundary()
-  }
-
-  func stopPlan() {
-    let save = ledger.plan?.key.service == QuotaProvider.codex.rawValue
-    ledger.stop()
-    if save { persistLedger() }
-    notice = nil
-    scheduleBoundary()
+  func clearQuotaHistory() {
+    ledger.clearHistory()
+    if activated { persistLedger() }
+    notice =
+      storageIssue
+      ? displayLanguage.choose("暂时无法保存历史清除结果", "Could not save the cleared history")
+      : displayLanguage.choose("已清除趋势图历史", "Chart history cleared")
   }
 
   func resetGeminiSession() {
     guard !isGeminiRefreshing else { return }
-    let ended = ledger.bind(.gemini, to: nil)
+    ledger.bind(.gemini, to: nil)
     geminiLimits = ResetBoundaries()
     alertHistory.removeAll { $0.id.hasPrefix("quota-Gemini-") }
     geminiQuota = nil
     geminiSource = nil
     geminiQuotaIsStale = false
     geminiAttempted = false
-    if ended { notice = displayLanguage.choose("Gemini 原计划已结束", "Gemini plan ended") }
     guard !isPreview else { return }
     localUsageServer.updateGeminiQuota(nil)
     requestWidgetRefresh(immediate: true)
@@ -629,9 +614,7 @@ final class UsageViewModel: ObservableObject {
     showingDiskCache = false
     consecutiveRefreshFailures = 0
     alertHistory.removeAll { $0.id.hasPrefix("quota-Codex-") }
-    if ledger.bind(.codex, to: current) {
-      notice = displayLanguage.choose("Codex 账号已变更，原计划已结束", "Account changed. Monitoring stopped.")
-    }
+    ledger.bind(.codex, to: current)
     persistLedger()
     clearSharedQuotaCaches()
     return true
@@ -826,11 +809,6 @@ final class UsageViewModel: ObservableObject {
           fetchedAt: sample.addingTimeInterval(-4))
         receiveGemini(GeminiObservation(source: source, quota: quota))
       }
-      if step == 12 && ["budget", "plan", "pace"].contains(scenario), let meter = codexMeters.first
-      {
-        startPlan(
-          meter: meter, target: end.addingTimeInterval(8 * 3600), reserve: 15, mode: .reserve)
-      }
     }
     previewNow = end
     if !hasCodex || scenario == "offline" { failCodex(CocoaError(.fileReadUnknown)) }
@@ -842,15 +820,13 @@ final class UsageViewModel: ObservableObject {
       historyUpdatedAt: end, fetchedAt: end)
     notificationsEnabled = scenario == "alerts"
     launchAtLoginEnabled = true
-    page =
-      MonitorPage(rawValue: scenario)
-      ?? (scenario == "form" ? .budget : scenario == "collecting" ? .trends : .overview)
+    page = MonitorPage(rawValue: scenario) ?? (scenario == "collecting" ? .trends : .overview)
   }
 }
 
 // One provider identity at a time. A reply may omit a reset date, including
 // just as the previous cycle ends. Retain the last explicit cutoff for display
-// expiry only. Do not project a budget from an imputed cycle, or copy a balance.
+// expiry only. Never copy a balance from a previous cycle.
 private struct ResetBoundaries {
   private var identity: String?
   private var known: [Int: Date] = [:]

@@ -211,7 +211,7 @@ public actor ResetRadarClient {
     var request = URLRequest(url: Self.sourceURL.appendingPathComponent(path))
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     let version =
-      Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.8.2"
+      Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.8.3"
     request.setValue(
       "CodexMonitor/\(version) (+https://github.com/Mintzz666/codex-monitor)",
       forHTTPHeaderField: "User-Agent"

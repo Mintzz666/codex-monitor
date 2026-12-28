@@ -184,5 +184,138 @@ enum MonitorChecks {
     _ = monitor.observe(reading(54, 51), at: end.addingTimeInterval(54), plan: closing)
     let result = monitor.observe(reading(62, 49), at: end.addingTimeInterval(62), plan: closing)
     try expect(result.report.plan?.status == .endedUnverified, "临界采样跨越保留线无法判定时不声称达标")
+    try checkQuotaHistory(in: directory, start: end)
+  }
+
+  private static func checkQuotaHistory(in directory: URL, start: Date) throws {
+    func expect(_ condition: Bool, _ label: String) throws {
+      guard condition else { throw Failure(errorDescription: label) }
+      print("PASS " + label)
+    }
+    func meter(
+      _ minute: Int, _ balance: Double, provider: QuotaProvider = .codex, minutes: Int = 10_080,
+      reset: Int = 19_000, cached: Bool = false
+    ) -> QuotaMeter {
+      QuotaMeter(
+        provider, minutes: minutes, remaining: balance, observedAt: at(minute),
+        resetsAt: at(reset), cached: cached)
+    }
+    func at(_ minute: Int) -> Date { start.addingTimeInterval(Double(minute) * 60) }
+    var ledger = MonitorLedger()
+    let settings = BudgetAlertSettings(enabled: [])
+    ledger.bind(.codex, to: "history-fixture")
+    ledger.bind(.gemini, to: "other-source-history")
+    let weekly = meter(0, 90)
+    let short = meter(0, 75, minutes: 300)
+    _ = ledger.ingest(.codex, values: [weekly, short], at: at(0), settings: settings)
+    _ = ledger.ingest(.codex, values: [meter(3, 89)], at: at(3), settings: settings)
+    _ = ledger.ingest(
+      .codex, values: [meter(6, 87, cached: true), meter(6, 73, minutes: 300)],
+      at: at(6), settings: settings)
+    _ = ledger.ingest(.codex, values: [meter(9, 86)], at: at(9), settings: settings)
+    _ = ledger.ingest(.codex, values: [meter(12, 100, reset: 20_000)], at: at(12), settings: settings)
+    _ = ledger.ingest(.codex, values: [meter(27, 99, reset: 20_000)], at: at(27), settings: settings)
+    _ = ledger.ingest(.codex, values: [meter(43, 98, reset: 20_000)], at: at(43), settings: settings)
+    try expect(
+      ledger.history(for: weekly, range: .sixHours, at: at(43)).map { $0.map(\.remainingPercent) }
+        == [[90, 89], [86], [100, 99], [98]],
+      "额度历史以实测点分段，缓存、缺读、重置和超过十五分钟的间隔不连线")
+    try expect(
+      ledger.history(for: short, range: .sixHours, at: at(43)).map { $0.map(\.remainingPercent) }
+        == [[75], [73]], "部分窗口缺读只中断对应窗口")
+
+    var cycleLedger = MonitorLedger()
+    cycleLedger.bind(.codex, to: "cycle-fixture")
+    let previousCycle = meter(0, 10, minutes: 300, reset: 5)
+    let currentCycle = meter(8, 90, minutes: 300, reset: 305)
+    for value in [previousCycle, currentCycle] {
+      _ = cycleLedger.ingest(.codex, values: [value], at: value.observedAt!, settings: settings)
+    }
+    try expect(
+      currentCycle.cycleStart == at(5)
+        && cycleLedger.history(for: currentCycle, range: .sinceReset, at: at(8))
+          .flatMap { $0 }.map(\.observedAt) == [at(8)]
+        && cycleLedger.history(for: currentCycle, range: .sixHours, at: at(8)).count == 2,
+      "五小时窗口按本次重置筛选，滚动视图仍含前一周期")
+    let unknownCycle = QuotaMeter(.codex, minutes: 300, remaining: 90, observedAt: at(8), resetsAt: nil)
+    try expect(
+      cycleLedger.history(for: unknownCycle, range: .sinceReset, at: at(8)).isEmpty
+        && cycleLedger.history(for: currentCycle, range: .sinceReset, at: at(305)).isEmpty,
+      "未知或过期周期不生成重置基线")
+
+    let gemini = meter(43, 80, provider: .gemini)
+    _ = ledger.ingest(.gemini, values: [gemini], at: at(43), settings: settings)
+    try expect(
+      ledger.history(for: gemini, range: .sevenDays, at: at(43)).count == 1,
+      "来源会话内可以读取 Gemini 额度历史")
+    ledger.bind(.gemini, to: "new-source-history")
+    try expect(
+      ledger.history(for: gemini, range: .sevenDays, at: at(43)).isEmpty,
+      "Gemini 来源变化后清空旧会话历史")
+    _ = ledger.ingest(.gemini, values: [gemini], at: at(43), settings: settings)
+
+    _ = ledger.ingest(.codex, values: [meter(360, 97, reset: 20_000)], at: at(360), settings: settings)
+    _ = ledger.ingest(.codex, values: [meter(10_080, 96, reset: 20_000)], at: at(10_080), settings: settings)
+    try expect(
+      ledger.history(for: weekly, range: .sixHours, at: at(10_080)).flatMap { $0 }.map(\.observedAt)
+        == [at(10_080)]
+        && ledger.history(for: weekly, range: .sevenDays, at: at(10_080)).first?.first?.observedAt == at(0)
+        && ledger.history(for: weekly, range: .sevenDays, at: at(10_081)).first?.first?.observedAt == at(3),
+      "六小时和七天各按时间查询，七天整点边界后不显示过期记录")
+
+    let file = directory.appendingPathComponent("quota-history.json")
+    try ledger.save(to: file)
+    let encoded = try String(contentsOf: file, encoding: .utf8)
+    try expect(!encoded.contains("new-source-history"), "Gemini 历史仅保存在会话内存")
+    var restored = MonitorLedger()
+    restored.bind(.codex, to: "different-account")
+    try restored.restore(from: file, fingerprint: "different-account", at: at(10_080))
+    try expect(restored.history(for: weekly, range: .sevenDays, at: at(10_080)).isEmpty,
+      "切换 Codex 账号后不能回读前一账号的额度图")
+    restored.bind(.codex, to: "history-fixture")
+    try restored.restore(from: file, fingerprint: "history-fixture", at: at(10_080))
+    _ = restored.ingest(.codex, values: [meter(10_081, 95, reset: 20_000)], at: at(10_081), settings: settings)
+    try expect(
+      restored.history(for: weekly, range: .sixHours, at: at(10_081)).map { $0[0].remainingPercent }
+        == [96, 95], "同账号重启后回读真实样本，重启间隔断线")
+    restored.clearHistory()
+    try restored.save(to: file)
+    let previousReport = restored.report(for: weekly, at: at(10_081))
+    var cleared = MonitorLedger()
+    cleared.bind(.codex, to: "history-fixture")
+    try cleared.restore(from: file, fingerprint: "history-fixture", at: at(10_081))
+    try expect(
+      cleared.history(for: weekly, range: .sevenDays, at: at(10_081)).isEmpty
+        && previousReport?.latest?.remainingPercent == 95,
+      "清空长图可跨重启且保留短期报告")
+
+    let legacyFile = directory.appendingPathComponent("legacy-1.8.2-ledger.json")
+    var legacyArchive = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+    legacyArchive.removeValue(forKey: "histories")
+    try JSONSerialization.data(withJSONObject: legacyArchive).write(to: legacyFile)
+    var migrated = MonitorLedger()
+    migrated.bind(.codex, to: "history-fixture")
+    try migrated.restore(from: legacyFile, fingerprint: "history-fixture", at: at(10_800))
+    try expect(
+      migrated.history(for: weekly, range: .sevenDays, at: at(10_800)).map { $0.map(\.remainingPercent) }
+        == [[96], [95]], "旧版存档的实测点可迁移，未知的连接保持断开")
+
+    var dense = MonitorLedger()
+    dense.bind(.codex, to: "dense-fixture")
+    for minute in stride(from: 0, through: 10_083, by: 3) {
+      let samples = [10_080, 300, 1_440, 60].map { meter(minute, 65, minutes: $0) }
+      _ = dense.ingest(.codex, values: samples, at: at(minute), settings: settings)
+    }
+    let denseFile = directory.appendingPathComponent("dense-ledger.json")
+    try dense.save(to: denseFile)
+    var recoveredDense = MonitorLedger()
+    recoveredDense.bind(.codex, to: "dense-fixture")
+    try recoveredDense.restore(from: denseFile, fingerprint: "dense-fixture", at: at(10_083))
+    let week = recoveredDense.history(for: weekly, range: .sevenDays, at: at(10_083))
+    let size = try denseFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max
+    try expect(
+      week.count == 1 && week.first?.count == 3_361
+        && week.first?.first?.observedAt == at(3) && size < 3 * 1024 * 1024,
+      "四窗口满七天记录可落盘并回读，限制存档大小（\(size) 字节）")
   }
 }

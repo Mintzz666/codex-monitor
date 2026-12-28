@@ -46,26 +46,15 @@ extension UsageViewModel {
         : QuotaFormat.percent(value?.current(at: now))
           + (value?.isWeekly == false ? " " + (value?.compactLabel ?? "") : "")
     }
-    if menuStyle == .monitor {
-      let selected = allMeters.first {
-        ledger.key(for: $0) == ledger.plan?.key && ledger.plan != nil
+    if menuStyle == .monitor, let meter = selectedMeter {
+      let value = item(String(meter.provider.rawValue.prefix(1)), [meter], busy: false)
+      let report = ledger.report(for: meter, at: now)
+      if meter.current(at: now) != nil,
+        let rate = report?.trends.first(where: { $0.ratePerHour != nil })?.ratePerHour
+      {
+        return value + " ↓" + paceNumber(rate) + "/h"
       }
-      if let plan = ledger.plan, selected == nil {
-        return String(plan.key.service.prefix(1)) + " —"
-      }
-      if let meter = selected ?? selectedMeter {
-        let value = item(String(meter.provider.rawValue.prefix(1)), [meter], busy: false)
-        let report = ledger.report(for: meter, at: now)
-        if let status = report?.plan?.status, status.terminal {
-          return value + " · " + displayLanguage.choose("结束", "End")
-        }
-        if meter.current(at: now) != nil,
-          let rate = report?.trends.first(where: { $0.ratePerHour != nil })?.ratePerHour
-        {
-          return value + " ↓" + paceNumber(rate) + "/h"
-        }
-        return value + " · —/h"
-      }
+      return value + " · —/h"
     }
     return menuStyle == .dual ? weeklyMenuValues(at: now).accessibilityText(displayLanguage) : "—"
   }
@@ -118,16 +107,6 @@ extension UsageViewModel {
     }
     if let source = geminiSource { lines.append("Gemini · " + source.name) }
     if let cards { lines.append(l.choose("重置卡 ", "Reset cards ") + String(cards.count)) }
-    if let plan = ledger.plan, let progress = ledger.planReport(at: now)?.plan {
-      let title = plan.meterLabel(l) + " · " + progress.status.title(l)
-      let reserve = l.choose("保留 ", "Reserve ") + QuotaFormat.percent(plan.reservePercent)
-      var details = [title, reserve, clock.format(progress.targetAt, "M/d HH:mm")]
-      if let pace = progress.suggestedRatePerHour {
-        details.append(l.choose("建议 ", "Target ") + paceNumber(pace) + l.choose(" 个百分点/时", " pp/h"))
-      }
-      if progress.risk == .pacingTooFast { details.append(l.choose("消耗偏快", "Above budget pace")) }
-      lines.append(details.joined(separator: " · "))
-    }
     return lines.joined(separator: "\n")
   }
 }

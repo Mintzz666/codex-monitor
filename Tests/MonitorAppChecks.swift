@@ -112,13 +112,12 @@ struct MonitorAppChecks {
       m.geminiMeters.first?.state(at: m.now) == .unavailable
         && m.geminiMeters.last?.current(at: m.now) == 17,
       "partial response does not reuse another client's weekly reading")
-    m.startPlan(
-      meter: m.geminiMeters.last!, target: m.now.addingTimeInterval(2000), reserve: 5,
-      mode: .reserve)
-    check(m.ledger.plan?.key.service == "Gemini", "Gemini plan")
+    let oldGemini = m.geminiMeters.last!
+    check(!m.ledger.history(for: oldGemini, range: .sixHours, at: m.now).isEmpty, "Gemini history")
     m.resetGeminiSession()
     check(
-      m.ledger.plan == nil && m.geminiQuota == nil && !m.codexMeters.isEmpty,
+      m.ledger.history(for: oldGemini, range: .sevenDays, at: m.now).isEmpty && m.geminiQuota == nil
+        && !m.codexMeters.isEmpty,
       "session reset isolation")
     let empty = fixture("empty")
     check(
@@ -142,16 +141,14 @@ struct MonitorAppChecks {
     check(
       !none.menuBarText.contains("%") && !none.handoffText(at: base).contains("%"),
       "no stale summary percentages")
-    let plan = fixture("budget")
-    let p = plan.ledger.planReport(at: base)?.plan
+    let history = fixture()
+    let meter = history.codexMeters[0]
     check(
-      p?.budgetRemainingPercent == 47 && p?.projectedRemaining?.upperBound == 0
-        && p?.risk == .pacingTooFast && p?.consumedPercent == 10, "budget readback")
-    plan.failCodex(CocoaError(.fileReadUnknown))
+      !history.ledger.history(for: meter, range: .sixHours, at: base).isEmpty, "history recorded")
+    history.clearQuotaHistory()
     check(
-      plan.ledger.planReport(at: base)?.plan?.status == .unavailable
-        && plan.ledger.planReport(at: base)?.plan?.projectedRemaining == nil,
-      "loss suspends plan estimates")
+      history.ledger.history(for: meter, range: .sevenDays, at: base).isEmpty
+        && meter.current(at: base) == 62, "history cleared without removing live readings")
     check(
       ProviderPolicy.delay(failures: 0, resets: [base], normal: 60, now: base) == 15
         && ProviderPolicy.delay(failures: 1, resets: [], normal: 60, now: base) == 15
@@ -182,20 +179,12 @@ struct MonitorAppChecks {
         at: afterReset, plan: plan, settings: settings)
       for lang in [AppLanguage.simplifiedChinese, .english] {
         let restored = lang.choose("已确认额度恢复", "Allowance restored")
-        let ending =
-          verified
-          ? lang.choose("低于保留量", "below reserve") : lang.choose("结果待核实", "result unknown")
-        let detail =
-          verified
-          ? lang.choose("临近截止剩余 7.4%", "Remaining near deadline 7.4%")
-          : lang.choose("打开 Monitor 查看记录", "Open Monitor for details")
         for events in [update.events, Array(update.events.reversed())] {
           let messages = AlertMessage.make(events: events, language: lang, clock: .singapore)
           check(
             messages.count == 1 && messages.first?.headline.contains(restored) == true
-              && messages.first?.headline.contains(ending) == true
-              && messages.first?.detail == detail,
-            "grouped reset and plan ending use closing evidence in \(lang.rawValue)")
+              && messages.first?.detail == lang.choose("剩余 100%", "Remaining 100%"),
+            "reset notification ignores archived plans in \(lang.rawValue)")
         }
       }
     }
@@ -224,24 +213,23 @@ struct MonitorAppChecks {
             fiveHour: nil, fetchedAt: observedAt)))
       return model.geminiMeters.first!
     }
-    let initial = receive(first, remaining: 80, after: 0)
-    model.startPlan(
-      meter: initial, target: base.addingTimeInterval(5000), reserve: 5, mode: .reserve)
+    _ = receive(first, remaining: 80, after: 0)
     _ = receive(first, remaining: 79, after: 600)
     _ = receive(first, remaining: 77, after: 1200)
     let sameHub = receive(first, remaining: 75, after: 1800)
     let sameReport = model.ledger.report(for: sameHub, at: model.now)
     check(
-      model.ledger.plan != nil
+      model.ledger.history(for: sameHub, range: .sevenDays, at: model.now).flatMap { $0 }.count == 4
         && sameReport?.points.count == 4 && sameReport?.trends.first?.ratePerHour == 10,
-      "Gemini hub continuity retains trend and plan")
+      "Gemini hub continuity retains trend and history")
     let newHub = receive(replacement, remaining: 74, after: 1980)
     let newReport = model.ledger.report(for: newHub, at: model.now)
     check(
-      model.ledger.plan == nil && newHub.current(at: model.now) == 74
+      model.ledger.history(for: newHub, range: .sixHours, at: model.now).flatMap { $0 }.count == 1
+        && newHub.current(at: model.now) == 74
         && newReport?.points.count == 1
         && newReport?.trends.allSatisfy { $0.ratePerHour == nil } == true,
-      "Gemini hub restart with the same PID and GUI process clears trend history and plan")
+      "Gemini hub restart with the same PID and GUI process clears trend history")
     check(
       source(first) != source("47102-1799815000-125413"),
       "different Gemini hub PIDs have distinct source generations")
@@ -250,21 +238,185 @@ struct MonitorAppChecks {
       handoff.contains("Antigravity") && !handoff.contains("47101") && !handoff.contains("822641"),
       "Gemini handoff omits hub process identity")
 
-    model.startPlan(
-      meter: newHub, target: base.addingTimeInterval(5000), reserve: 5, mode: .reserve)
-    check(model.ledger.plan != nil, "replacement hub can start a new plan")
     model.setNotifications(true)
     let unverified = receive(nil, remaining: 7, after: 2160)
     let unverifiedSource = model.geminiSource
     check(
-      model.ledger.plan == nil && unverified.current(at: model.now) == 7,
-      "unverified hub quota is visible and ends the plan")
+      model.ledger.history(for: unverified, range: .sevenDays, at: model.now).isEmpty
+        && unverified.current(at: model.now) == 7,
+      "unverified hub quota is visible without history")
     let nextUnverified = receive(nil, remaining: 6, after: 2340)
     check(
       model.geminiSource != unverifiedSource
         && model.ledger.report(for: nextUnverified, at: model.now) == nil
         && model.alertHistory.isEmpty,
       "unverified hubs have no trend or repeated low quota alerts")
+  }
+
+  static func exerciseHistoryCurve() {
+    func sample(_ second: Int, _ value: Double, _ reset: Double? = 9000) -> BudgetReading {
+      BudgetReading(
+        observedAt: base.addingTimeInterval(Double(second)), remainingPercent: value,
+        resetsAt: reset.map { base.addingTimeInterval($0) })
+    }
+    let imported = (0..<32).map { i in
+      [sample(i * 195, Double(90 - i / 6), i.isMultiple(of: 2) ? 9000 : 9001)]
+    }
+    let recent = [sample(6200, 84), sample(6400, 84)]
+    let merged = HistoryCurve.displaySegments(imported + [recent])
+    check(
+      merged == [imported.flatMap { $0 } + recent],
+      "legacy singleton readings and nearby live samples form one trace without changing values")
+    let separate = [
+      [sample(0, 90)], [sample(241, 89)], [sample(300, 90)], [sample(400, 86, 10000)],
+      [sample(500, 85, nil)], [sample(600, 84, nil)],
+    ]
+    check(
+      HistoryCurve.displaySegments(separate) == separate,
+      "gaps, increases and changed or unknown reset cycles stay disconnected")
+    let window = [[sample(600, 88), sample(1200, 85), sample(1800, 80)]]
+    let axis = HistoryAxis(segments: window, reset: nil)!
+    check(
+      window[0].map(axis.fraction) == [0, 0.5, 1] && !axis.hasReset,
+      "a short history fills both edges of a rolling view")
+    let cycle = HistoryAxis(segments: window, reset: base)!
+    check(
+      cycle.start == base && cycle.hasReset && cycle.estimatedPrefix
+        && cycle.fraction(window[0][0]) == 1.0 / 3 && cycle.fraction(window[0][2]) == 1,
+      "the reset baseline takes no place among measured samples")
+    let single = HistoryAxis(segments: [[window[0][0]]], reset: nil)!
+    check(
+      single.fraction(window[0][0]) == 1 && HistoryAxis(segments: [], reset: base) == nil,
+      "a single reading is right aligned and empty history draws no estimate")
+    let samples: [CGPoint] = [
+      .init(x: 0, y: 1), .init(x: 3, y: 1), .init(x: 4, y: 30),
+      .init(x: 6, y: 31), .init(x: 18, y: 60), .init(x: 19, y: 60),
+    ]
+    let fit = HistoryCurve.fitted(samples)
+    check(
+      fit.first == samples.first && fit.last == samples.last
+        && zip(fit, fit.dropFirst()).allSatisfy { $0.y <= $1.y }
+        && zip(fit, samples).allSatisfy { $0.x == $1.x && abs($0.y - $1.y) <= 3 }
+        && fit != samples, "bounded fit preserves timestamps, endpoints and direction")
+    var index = 0
+    var valid = true
+    HistoryCurve.path(samples).forEach { element in
+      switch element {
+      case .move(let start): valid = valid && start == samples[0]
+      case .curve(let point, let c1, let c2):
+        let a = samples[index]
+        index += 1
+        valid = valid && point == samples[index] && a.x < c1.x && c1.x < c2.x && c2.x < point.x
+        for i in 0...50 {
+          let t = CGFloat(i) / 50
+          let u = 1 - t
+          let start = u * u * u * a.y + 3 * u * u * t * c1.y
+          let y = start + 3 * u * t * t * c2.y + t * t * t * point.y
+          valid = valid && y >= a.y - 1e-9 && y <= point.y + 1e-9
+        }
+      default: valid = false
+      }
+    }
+    check(
+      valid && index == samples.count - 1, "smooth curve preserves samples and does not overshoot")
+  }
+
+  static func exerciseWeekChart() throws {
+    let model = fixture("empty")
+    let reset = base.addingTimeInterval(-3 * 86400)
+    // Synthetic samples with an outage and a verified reset.
+    for step in stride(from: 1007, through: 0, by: -1) where !(240...270).contains(step) {
+      let time = base.addingTimeInterval(-Double(step * 600) - 12)
+      let used = time < reset ? 94 - Double(step - 432) / 9 : 58 - Double(step) / 8
+      model.previewNow = time
+      model.receiveCodex(
+        UsageSnapshot(
+          usedPercent: used.rounded(), windowDurationMinutes: 10080,
+          resetsAt: time < reset ? reset : reset.addingTimeInterval(7 * 86400),
+          planType: "pro", limitName: "Codex",
+          reachedLimitType: nil, additionalWindows: [], tokenUsage: nil,
+          accountFingerprint: "preview", rateLimitsJSON: "{}", observedAt: time), at: time)
+    }
+    model.previewNow = base
+    model.page = .trends
+    model.historyRange = .sevenDays
+    let meter = model.codexMeters[0]
+    check(
+      model.ledger.history(for: meter, range: .sevenDays, at: base).count == 3,
+      "weekly chart separates reset and missing readings")
+    check(
+      model.ledger.history(for: meter, range: .sixHours, at: base).count == 1,
+      "six-hour chart excludes old interruptions")
+    let current = model.ledger.history(for: meter, range: .sinceReset, at: base)
+    check(
+      current.count == 2 && meter.cycleStart == reset
+        && current.flatMap { $0 }.allSatisfy { $0.observedAt >= reset },
+      "current cycle skips previous window and preserves the outage")
+    for (range, name) in [(QuotaHistoryRange.sevenDays, "week"), (.sixHours, "hours"),
+      (.sinceReset, "cycle")]
+    {
+      model.historyRange = range
+      let root = UsageMenuView(
+        viewModel: model, badgeIntegrationModel: BadgeIntegrationViewModel(),
+        language: .constant(language)
+      ).background(Color(nsColor: .windowBackgroundColor))
+        .environment(\.colorScheme, .dark).fixedSize(horizontal: false, vertical: true)
+      try DocumentationSnapshot.capture(root, dark: true).write(
+        to: output.appendingPathComponent(name + ".png"))
+    }
+  }
+
+  static func exerciseViewport() {
+    UserDefaults.standard.set("Always", forKey: "AppleShowScrollBars")
+    defer { UserDefaults.standard.removeObject(forKey: "AppleShowScrollBars") }
+    for language in [AppLanguage.simplifiedChinese, .english] {
+      let model = fixture("four", lang: language)
+      let menu = UsageMenuView(
+        viewModel: model, badgeIntegrationModel: BadgeIntegrationViewModel(),
+        language: .constant(language))
+      var measured: CGFloat = 0
+      let root = MenuViewport(menuContent: menu) { measured = $0 }
+      let view = NSHostingView(rootView: root)
+      view.sizingOptions = []
+      let window = NSPanel(
+        contentRect: NSRect(x: 0, y: 0, width: UsageMenuView.width, height: 600),
+        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.contentView = view
+      window.alphaValue = 0
+      window.ignoresMouseEvents = true
+      window.setFrameOrigin(NSPoint(x: -8000, y: -8000))
+      window.orderBack(nil)
+      func descendants(_ node: NSView) -> [NSView] { [node] + node.subviews.flatMap(descendants) }
+      func layout(_ height: CGFloat) {
+        window.setContentSize(NSSize(width: UsageMenuView.width, height: height))
+        view.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.07))
+      }
+      layout(600)
+      check(measured > 300 && measured < 600, "four meters fit a standard display")
+      layout(ceil(measured) + 1)
+      check(
+        descendants(view).compactMap { $0 as? NSScrollView }.allSatisfy { !$0.hasVerticalScroller },
+        "no reserved scrollbar gutter when content fits")
+      let original = measured
+      layout(280)
+      let scroll = descendants(view).compactMap { $0 as? NSScrollView }.first {
+        $0.documentView?.frame.height ?? 0 > 280
+      }
+      check(
+        scroll != nil && abs((scroll?.contentSize.width ?? 0) - UsageMenuView.width) < 1,
+        "short screen scrolls at full width")
+      model.page = .trends
+      layout(280)
+      check(measured != original && measured > 280, "trend page updates viewport height")
+      layout(ceil(measured) + 1)
+      check(
+        descendants(view).compactMap { $0 as? NSScrollView }.allSatisfy { !$0.hasVerticalScroller },
+        "gutter disappears after resize")
+      window.orderOut(nil)
+      window.contentView = nil
+    }
   }
 
   static func exerciseControls() {
@@ -320,12 +472,11 @@ struct MonitorAppChecks {
     func press(_ id: String) {
       let height = view.bounds.height
       switch id {
-      case "page-trends": click(id, x: 186, top: 64)
-      case "page-budget": click(id, x: 300, top: 64)
-      case "page-overview": click(id, x: 71, top: 64)
-      case "start-plan": click(id, x: 186, top: height - 118)
-      case "stop-plan": click(id, x: 319, top: height - 105)
-      case "confirm-stop": click(id, x: 319, top: height - 105)
+      case "page-trends": click(id, x: 94, top: 26)
+      case "page-overview": click(id, x: 41, top: 26)
+      case "week": click(id, x: 322, top: 96)
+      case "hours": click(id, x: 244, top: 96)
+      case "since-reset": click(id, x: 165, top: 96)
       case "show-radar": click(id, x: 300, top: height - 61)
       case "radar-enabled": click(id, x: 327, top: 156)
       case "show-settings": click(id, x: 346, top: 25)
@@ -340,17 +491,13 @@ struct MonitorAppChecks {
     let height = view.fittingSize.height
     press("page-trends")
     check(model.page == .trends && view.fittingSize.height != height, "switch, relayout and resize")
-    press("page-budget")
-    check(model.ledger.plan == nil, "no plan before confirmation")
-    press("start-plan")
-    check(
-      model.ledger.plan?.reservePercent == 10
-        && model.ledger.plan?.targetAt == base.addingTimeInterval(10800),
-      "button creates Singapore time plan")
-    press("stop-plan")
-    check(model.ledger.plan != nil, "first stop requires confirmation")
-    press("confirm-stop")
-    check(model.ledger.plan == nil, "confirmed stop clears plan")
+    check(model.historyRange == .sinceReset, "default since reset")
+    press("week")
+    check(model.historyRange == .sevenDays, "seven-day switch")
+    press("hours")
+    check(model.historyRange == .sixHours, "six-hour switch")
+    press("since-reset")
+    check(model.historyRange == .sinceReset, "return to current cycle")
     press("page-overview")
     press("show-radar")
     check(model.page == .radar, "radar displayed")
@@ -438,9 +585,10 @@ struct MonitorAppChecks {
     check(
       m.displayLanguage == .english && m.lastUpdated == base,
       "queued language and original receipt time")
-    m.startPlan(
-      meter: m.codexMeters[0], target: base.addingTimeInterval(2700), reserve: 5, mode: .reserve)
-    check(m.ledger.plan != nil, "verified fixture plan active")
+    let former = m.codexMeters[0]
+    check(
+      !m.ledger.history(for: former, range: .sixHours, at: base).isEmpty, "verified fixture history"
+    )
     scripts.time = base.addingTimeInterval(60)
     m.previewNow = scripts.time
     scripts.blockCodex = true
@@ -456,8 +604,9 @@ struct MonitorAppChecks {
     scripts.blockCodex = false
     await until { !m.isRefreshing }
     check(
-      m.snapshot == nil && m.ledger.plan == nil && m.isGeminiRefreshing,
-      "in-flight account switch invalidates old reading and plan")
+      m.snapshot == nil && m.ledger.history(for: former, range: .sevenDays, at: m.now).isEmpty
+        && m.isGeminiRefreshing,
+      "in-flight account switch invalidates old reading and history")
     scripts.blockGemini = false
     await switching.value
     scripts.time = base.addingTimeInterval(62)
@@ -721,8 +870,13 @@ struct MonitorAppChecks {
     exerciseAlertMessages()
     exerciseGeminiHubGeneration()
     exerciseControls()
+    exerciseViewport()
+    exerciseHistoryCurve()
     exerciseDailyTokenWidget()
-    do { try exerciseWidget() } catch {
+    do {
+      try exerciseWeekChart()
+      try exerciseWidget()
+    } catch {
       fputs("FAIL native capture \(error)\n", stderr)
       exit(1)
     }

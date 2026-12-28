@@ -46,75 +46,65 @@ struct TrendsPane: View {
     let now = model.now
     VStack(alignment: .leading, spacing: 11) {
       MeterSelector(model: model)
+      HStack {
+        Text(l.choose("剩余额度", "Remaining")).font(.headline)
+        Spacer()
+        Picker(l.choose("时间范围", "Time range"), selection: $model.historyRange) {
+          Text(l.choose("自上次重置", "Since reset")).tag(QuotaHistoryRange.sinceReset)
+          Text(l.choose("近 6 小时", "6 hours")).tag(QuotaHistoryRange.sixHours)
+          Text(l.choose("近 7 天", "7 days")).tag(QuotaHistoryRange.sevenDays)
+        }
+        .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+        .accessibilityIdentifier("history-range")
+      }
       if let meter = model.selectedMeter, let report = model.ledger.report(for: meter, at: now) {
         let live =
           report.isCurrent && meter.current(at: now) != nil
           && report.latest?.observedAt == meter.observedAt
-        VStack(alignment: .leading, spacing: 12) {
-          HStack {
-            Text(l.choose("剩余额度", "Remaining quota")).font(.headline)
-            Spacer()
-            Text(l.choose("近 3 小时", "Last 3 hours")).noteText()
-          }
-          if report.points.count >= 2 {
-            HistoryPlot(
-              points: report.points, clock: model.clock, now: now,
-              color: live ? MonitorPalette.color(meter, at: now) : .secondary,
-              language: l)
-          } else {
-            Label(
-              l.choose("已开始观测，等待下一个样本", "Waiting for the next sample"),
-              systemImage: "chart.xyaxis.line"
-            )
-            .font(.callout).foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, minHeight: 66)
-          }
-          Divider()
-          HStack(alignment: .top, spacing: 0) {
+        let history = model.ledger.history(for: meter, range: model.historyRange, at: now)
+        let segments = HistoryCurve.displaySegments(history)
+        let reset = model.historyRange == .sinceReset ? meter.cycleStart : nil
+        if let axis = HistoryAxis(segments: segments, reset: reset) {
+          HistoryPlot(
+            segments: segments, axis: axis, clock: model.clock, live: live,
+            color: live ? MonitorPalette.color(meter, at: now) : .secondary, language: l
+          )
+          .id(meter.id + model.historyRange.rawValue)
+        } else {
+          Text(
+            model.historyRange == .sinceReset && reset == nil
+              ? l.choose("重置时间未知，请切换时间范围。", "Reset unknown. Select another range.")
+              : l.choose("等待新的额度读数", "Waiting for a new reading")
+          ).noteText().frame(maxWidth: .infinity, minHeight: 112)
+        }
+        Divider()
+        VStack(alignment: .leading, spacing: 6) {
+          Text(l.choose("近期消耗速度（百分点 / 小时）", "Recent pace (pp per hour)"))
+            .font(.subheadline.weight(.medium))
+          HStack(spacing: 0) {
             ForEach(report.trends, id: \.period) { trend in
-              VStack(alignment: .leading, spacing: 4) {
+              VStack(alignment: .leading, spacing: 3) {
                 Text(period(trend.period)).noteText()
                 Text(live ? trend.ratePerHour.map(model.paceNumber) ?? "—" : "—")
-                  .font(.system(size: 19, weight: .semibold, design: .rounded))
-                  .monospacedDigit()
-                let delta = live ? trend.dropPercent : nil
-                Text(
-                  delta.map { l.choose("下降 ", "Drop ") + model.paceNumber($0) }
-                    ?? l.choose("待观测", "Waiting")
-                ).noteText()
-              }.frame(maxWidth: .infinity, alignment: .leading)
-                .help(detail(trend, live: live))
+                  .font(.system(size: 16, weight: .medium)).monospacedDigit()
+              }
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .help(detail(trend, live: live))
             }
           }
-          Text(
-            l.choose(
-              "上行为每小时消耗，下行为时段降幅，单位均为百分点。",
-              "Hourly rate above, period drop below. Both in percentage points.")
-          ).noteText()
-        }.monitorPanel()
-        if live, let drop = report.trends.first?.dropPercent, drop >= 5 {
-          Text(
-            l.choose(
-              "近半小时账号共下降 " + model.paceNumber(drop) + " 个百分点，无法判断来自哪台设备。",
-              "Account down " + model.paceNumber(drop) + " pp in 30 min. Device unknown.")
-          )
-          .noteText()
         }
+        Divider()
         forecast(meter, report, live: live, now: now)
         if meter.provider == .gemini {
           Text(
             l.choose(
-              "Gemini 只统计本次来源会话，切换账号后请在设置中清空记录。",
-              "Gemini is session-only. Clear history in Settings after switching accounts.")
+              "仅本次会话。切换 Gemini 账号后，请在设置中清空记录。",
+              "Session only. Clear history in Settings after changing Gemini accounts.")
           ).noteText()
         }
       } else {
-        Text(
-          l.choose(
-            "等待可核实的账号和额度窗口。可在概览中分别重试。",
-            "Waiting for a verified account and window. Retry in Overview.")
-        )
-        .noteText().monitorPanel()
+        Text(l.choose("等待账号和额度读数，可在概览中重试。", "Waiting for a verified reading. Retry in Overview."))
+          .noteText().frame(maxWidth: .infinity, minHeight: 112)
       }
     }
   }
@@ -139,7 +129,7 @@ struct TrendsPane: View {
     -> some View
   {
     VStack(alignment: .leading, spacing: 7) {
-      Label(l.choose("预计耗尽", "Estimated depletion"), systemImage: "hourglass").font(.headline)
+      Text(l.choose("预计耗尽", "Estimated depletion")).font(.subheadline.weight(.medium))
       if !live {
         Text(l.choose("读数待核实，估算已暂停。", "Waiting for a verified reading. Estimates paused."))
           .noteText()
@@ -156,8 +146,8 @@ struct TrendsPane: View {
           .lineLimit(1).minimumScaleFactor(0.73)
         Text(
           l.choose(
-            "区间反映近期不同消耗速度和读数精度。其他设备也会影响结果。",
-            "Range based on recent rates and reading precision. Other devices affect the result.")
+            "按近期用量估算，包含其他设备的消耗。",
+            "Based on recent usage across devices.")
         ).noteText()
       } else {
         Text(estimateReason(meter, report)).noteText()
@@ -166,7 +156,7 @@ struct TrendsPane: View {
         Text(l.choose("本窗口重置  ", "Resets  ") + model.clock.format(reset, "M/d HH:mm"))
           .font(.caption.weight(.medium)).foregroundStyle(.secondary)
       }
-    }.monitorPanel()
+    }
   }
 
   private func estimateReason(_ meter: QuotaMeter, _ report: BudgetReport) -> String {
@@ -176,84 +166,259 @@ struct TrendsPane: View {
     let rates = report.trends.compactMap(\.ratePerHour)
     if rates.isEmpty {
       return l.choose(
-        "通常需约 30 分钟的连续观测。变化小于读数精度时不作推算。",
+        "需连续观测约 30 分钟，且余额有可测变化。",
         "Usually needs 30 minutes of readings. Changes below reading precision are excluded.")
     }
     if rates.contains(0) {
-      return l.choose("部分时段余额没有明显变化，暂无可靠区间。", "Flat readings prevent a reliable range.")
+      return l.choose("近期余额变化太小，暂时无法估算。", "Flat readings prevent a reliable range.")
     }
     return l.choose("按近期速度，预计可用到本次重置。", "At recent rates, quota is likely to last until reset.")
   }
 }
 
+// Filter by the requested range first, then use all available plot width.
+struct HistoryAxis {
+  let start: Date
+  let end: Date
+  let hasReset: Bool
+  let estimatedPrefix: Bool
+
+  init?(segments: [[BudgetReading]], reset: Date?) {
+    guard let first = segments.first?.first, let last = segments.last?.last else { return nil }
+    start = reset ?? first.observedAt
+    end = last.observedAt
+    hasReset = reset != nil
+    estimatedPrefix = hasReset && first.observedAt.timeIntervalSince(start) > 240
+  }
+
+  var span: TimeInterval { end.timeIntervalSince(start) }
+  var format: String { span >= 86400 ? "M/d HH:mm" : (span < 120 ? "HH:mm:ss" : "HH:mm") }
+
+  func fraction(_ reading: BudgetReading) -> Double {
+    guard span > 0 else { return 1 }
+    return reading.observedAt.timeIntervalSince(start) / span
+  }
+}
+
 private struct HistoryPlot: View {
-  let points: [BudgetReading]
+  let segments: [[BudgetReading]]
+  let axis: HistoryAxis
   let clock: MonitorClock
-  let now: Date
+  let live: Bool
   let color: Color
   let language: AppLanguage
+  @ViewState private var cursor: Double?
 
   var body: some View {
-    let first = points.first!
-    let last = points.last!
-    let low = max(0, floor((points.map(\.remainingPercent).min() ?? 0) - 1))
-    let high = min(100, ceil((points.map(\.remainingPercent).max() ?? 100) + 1))
-    let start = max(
-      now.addingTimeInterval(-10800), min(first.observedAt, now.addingTimeInterval(-1800)))
-    let duration = max(1, now.timeIntervalSince(start))
-    return HStack(spacing: 6) {
-      VStack(alignment: .trailing, spacing: 1) {
-        Text(QuotaFormat.percent(high))
-        Spacer()
-        Text(QuotaFormat.percent(low))
-      }.frame(height: 87).padding(.bottom, 19)
-      VStack(spacing: 7) {
-        Canvas { context, size in
-          func point(_ item: BudgetReading) -> CGPoint {
-            let x = max(0, min(1, item.observedAt.timeIntervalSince(start) / duration))
-            let y = (high - item.remainingPercent) / max(high - low, 1)
-            return CGPoint(x: 3 + x * (size.width - 6), y: 3 + y * (size.height - 6))
+    let points = segments.flatMap { $0 }
+    let low = max(0, floor(((points.map(\.remainingPercent).min() ?? 0) - 3) / 5) * 5)
+    let high =
+      axis.hasReset
+      ? 100 : min(100, ceil(((points.map(\.remainingPercent).max() ?? 100) + 3) / 5) * 5)
+    let sample: BudgetReading? = cursor.flatMap { x in
+      guard let hit = points.min(by: { abs(axis.fraction($0) - x) < abs(axis.fraction($1) - x) }),
+        abs(axis.fraction(hit) - x) <= 0.035
+      else { return nil }
+      return hit
+    }
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        VStack(alignment: .trailing, spacing: 0) {
+          Text(QuotaFormat.percent(high))
+          Spacer()
+          Text(QuotaFormat.percent((high + low) / 2))
+          Spacer()
+          Text(QuotaFormat.percent(low))
+        }
+        .frame(width: 36, height: 112, alignment: .trailing)
+        GeometryReader { proxy in
+          Canvas { context, size in
+            func position(_ point: BudgetReading) -> CGPoint {
+              let y = (high - point.remainingPercent) / max(high - low, 1)
+              return CGPoint(
+                x: 3 + axis.fraction(point) * (size.width - 6), y: 6 + y * (size.height - 12))
+            }
+            var grid = Path()
+            for y in [6.0, size.height / 2, size.height - 6] {
+              grid.move(to: .init(x: 0, y: y))
+              grid.addLine(to: .init(x: size.width, y: y))
+            }
+            context.stroke(grid, with: .color(.secondary.opacity(0.25)), lineWidth: 0.7)
+            func dot(_ reading: BudgetReading, radius: CGFloat) {
+              let p = position(reading)
+              let rect = CGRect(
+                x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2)
+              context.fill(Path(ellipseIn: rect), with: .color(color))
+            }
+            for (index, segment) in segments.enumerated() {
+              guard let first = segment.first else { continue }
+              let step = first.resolution * (size.height - 12) / max(high - low, 1)
+              var trace = HistoryCurve.fitted(segment.map(position), tolerance: max(3, 0.6 * step))
+              var ink = GraphicsContext.Shading.color(color)
+              if index == 0 && axis.hasReset {
+                // The full allowance is a drawing anchor, never a measured reading.
+                let origin = CGPoint(x: 3, y: 6)
+                if trace.first != origin { trace.insert(origin, at: 0) }
+                if axis.estimatedPrefix {
+                  let join = position(first)
+                  ink = .linearGradient(
+                    Gradient(colors: [color.opacity(0.55), color]),
+                    startPoint: CGPoint(x: max(3, join.x - 6), y: join.y), endPoint: join)
+                }
+              }
+              context.stroke(
+                HistoryCurve.path(trace), with: ink,
+                style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+              if trace.count == 1 { dot(first, radius: 2.2) }
+            }
+            if let sample {
+              let x = position(sample).x
+              var guide = Path()
+              guide.move(to: CGPoint(x: x, y: 0))
+              guide.addLine(to: CGPoint(x: x, y: size.height))
+              context.stroke(guide, with: .color(.secondary.opacity(0.65)), lineWidth: 1)
+            }
+            if let selected = sample ?? points.last { dot(selected, radius: 3) }
           }
-          var axis = Path()
-          for height in [3.0, size.height / 2, size.height - 3] {
-            axis.move(to: .init(x: 0, y: height))
-            axis.addLine(to: .init(x: size.width, y: height))
-          }
-          context.stroke(
-            axis, with: .color(.secondary.opacity(0.23)),
-            style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
-          var line = Path()
-          line.move(to: point(first))
-          for (a, b) in zip(points, points.dropFirst()) {
-            if b.observedAt.timeIntervalSince(a.observedAt) > 900 {
-              line.move(to: point(b))
-            } else {
-              line.addLine(to: point(b))
+          .contentShape(Rectangle())
+          .help(language.choose("曲线已平滑，悬停查看实测值", "Smoothed trend. Hover for recorded values."))
+          .onContinuousHover { phase in
+            switch phase {
+            case .active(let location): cursor = (location.x - 3) / max(1, proxy.size.width - 6)
+            case .ended: cursor = nil
             }
           }
-          context.stroke(
-            line, with: .color(color),
-            style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-          let end = point(last)
-          context.fill(
-            Path(ellipseIn: CGRect(x: end.x - 3, y: end.y - 3, width: 6, height: 6)),
-            with: .color(color))
-        }.frame(height: 87)
+        }.frame(height: 112)
+      }
+      HStack {
+        if axis.span > 0 { Text(clock.format(axis.start, axis.format)) }
+        Spacer()
+        Text(live ? language.choose("现在", "Now") : clock.format(axis.end, axis.format))
+      }
+      .overlay {
+        if axis.span >= 2 {
+          Text(clock.format(axis.start.addingTimeInterval(axis.span / 2), axis.format))
+        }
+      }
+      .padding(.leading, 44)
+      if let point = sample ?? points.last {
         HStack {
-          Text(clock.format(start, "HH:mm"))
-          Spacer()
-          Text(clock.format(start.addingTimeInterval(duration / 2), "HH:mm"))
-          Spacer()
-          Text(clock.format(now, "HH:mm"))
+          Text(
+            (sample == nil
+              ? language.choose("最新实测  ", "Latest  ") : language.choose("实测  ", "Sample  "))
+              + clock.format(point.observedAt, "M/d HH:mm") + " · "
+              + QuotaFormat.percent(point.remainingPercent))
+          Spacer(minLength: 2)
+          if axis.estimatedPrefix {
+            Text(language.choose("浅色为估算", "Faint line estimated"))
+          } else if points.count == 1 {
+            Text(language.choose("等待下个样本", "One sample"))
+          } else if segments.count > 1 {
+            Text(language.choose("重置或缺测处断开", "Gaps or resets"))
+          }
         }
       }
     }
-    .font(.system(size: 10).monospacedDigit())
-    .foregroundStyle(.secondary)
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(language.choose("余额变化", "Balance history"))
-    .accessibilityValue(
-      QuotaFormat.percent(first.remainingPercent) + " → "
-        + QuotaFormat.percent(last.remainingPercent))
+    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+    .accessibilityElement(children: .combine)
+  }
+}
+
+// Shape-preserving cubic Hermite interpolation in plot coordinates. Each control
+// point stays between its neighbouring samples, even with uneven sample times.
+enum HistoryCurve {
+  // Legacy imports mark every reading as a segment start. For display only,
+  // bridge a normal three-minute sample interval plus a minute of polling jitter.
+  // The ledger keeps its original interruption flags for all other consumers.
+  static func displaySegments(_ history: [[BudgetReading]]) -> [[BudgetReading]] {
+    var runs: [[BudgetReading]] = []
+    for segment in history {
+      guard let first = segment.first else { continue }
+      if let last = runs.last?.last, let reset = last.resetsAt, let nextReset = first.resetsAt,
+        abs(nextReset.timeIntervalSince(reset)) <= 1, first.observedAt < reset,
+        first.observedAt > last.observedAt,
+        first.observedAt.timeIntervalSince(last.observedAt) <= 240,
+        first.remainingPercent <= last.remainingPercent
+      {
+        runs[runs.count - 1].append(contentsOf: segment)
+      } else {
+        runs.append(segment)
+      }
+    }
+    return runs
+  }
+
+  // One display-scale smoothing pass over each uninterrupted run. Weight by
+  // actual horizontal separation, so sparse readings and gaps stay distinct.
+  static func fitted(_ samples: [CGPoint], tolerance: CGFloat = 3) -> [CGPoint] {
+    guard samples.count > 2 else { return samples }
+    var result = samples
+    for i in 1..<(samples.count - 1) {
+      let center = samples[i]
+      var weighted = center.y
+      var total: CGFloat = 1
+      for direction in [-1, 1] {
+        for step in 1...24 {
+          let j = i + direction * step
+          // Reflect the trace about each endpoint so the fit approaches it smoothly.
+          let neighbor: CGPoint
+          if samples.indices.contains(j) {
+            neighbor = samples[j]
+          } else {
+            let edge = j < 0 ? 0 : samples.count - 1
+            let mirror = 2 * edge - j
+            guard samples.indices.contains(mirror) else { break }
+            neighbor = CGPoint(
+              x: 2 * samples[edge].x - samples[mirror].x,
+              y: 2 * samples[edge].y - samples[mirror].y)
+          }
+          let distance = abs(neighbor.x - center.x)
+          if distance >= 24 { break }
+          let weight = exp(-distance * distance / 128)
+          total += weight
+          weighted += weight * neighbor.y
+        }
+      }
+      // Leave room for rounding of integer quota readings at high vertical zoom.
+      let y = min(center.y + tolerance, max(center.y - tolerance, weighted / total))
+      let end = samples[samples.count - 1].y
+      result[i].y =
+        samples[0].y <= end
+        ? min(end, max(result[i - 1].y, y)) : max(end, min(result[i - 1].y, y))
+    }
+    return result
+  }
+
+  static func path(_ points: [CGPoint]) -> Path {
+    var result = Path()
+    guard let first = points.first else { return result }
+    result.move(to: first)
+    guard points.count > 1 else { return result }
+    func slope(_ i: Int) -> CGFloat {
+      let a = points[i]
+      let b = points[i + 1]
+      return b.x > a.x ? (b.y - a.y) / (b.x - a.x) : 0
+    }
+    func tangent(_ i: Int) -> CGFloat {
+      if i == 0 { return slope(0) }
+      if i == points.count - 1 { return slope(i - 1) }
+      let left = slope(i - 1)
+      let right = slope(i)
+      guard left * right > 0 else { return 0 }
+      return 2 * left * right / (left + right)
+    }
+    var previous = tangent(0)
+    for i in 1..<points.count {
+      let a = points[i - 1]
+      let b = points[i]
+      let next = tangent(i)
+      let third = (b.x - a.x) / 3
+      result.addCurve(
+        to: b,
+        control1: CGPoint(x: a.x + third, y: a.y + previous * third),
+        control2: CGPoint(x: b.x - third, y: b.y - next * third))
+      previous = next
+    }
+    return result
   }
 }

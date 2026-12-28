@@ -4,7 +4,7 @@
 
 ```text
 Codex app-server ──────────────┐
-                               ├──► Native status menu + budget monitor
+                               ├──► Native status menu + usage trends
 Local Google client / CLI ─────┘       ├──► loopback v2 ──► WidgetKit and Badge
                                        └──► Codex cache ──► WidgetKit offline
 
@@ -33,11 +33,19 @@ identity check before accepting a shared quota snapshot.
 
 The App Group stores the last verified Codex snapshot and widget preferences.
 A separate local file at `~/Library/Application Support/Codex Monitor/usage-ledger-v1.json`
-stores the current Codex fingerprint, a bounded history of percentages and times,
-budget and deduplication state. Only the owner can read the file. Monitor verifies
-the identity again before resuming estimates. It keeps Gemini readings, source
-and budget in memory. Changing the responding hub process starts a new history.
+stores the current Codex fingerprint, up to seven days of quota observations,
+and alert deduplication state. Only the owner can read the file. Monitor verifies
+the identity again before resuming estimates. Gemini observations stay in memory for this session. Changing the responding hub process starts a new history.
 If the process lifetime cannot be verified the reading is display-only.
+The chart can join adjacent runs up to four minutes apart when both readings
+identify the same reset and the balance has not increased. This includes
+isolated samples imported from older versions. Smoothing is display-only.
+Hover values, pace and forecasts use the original observations.
+The default view infers the last reset from the next reset minus the window
+duration. Its 100% starting point is a visual reference only. A pale line
+marks a gap of more than four minutes before the first measurement. The
+six-hour and seven-day views scale to the first and last available readings
+within the selected period.
 An account change inside the same process is not observable, so clear the
 session manually.
 Only an explicit handoff action copies the account-level summary. Clipboard and

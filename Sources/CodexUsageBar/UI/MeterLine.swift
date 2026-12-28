@@ -26,14 +26,14 @@ enum MonitorPalette {
 
 extension View {
   func monitorPanel() -> some View {
-    self.padding(13)
+    self.padding(11)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(
-        Color(nsColor: .controlBackgroundColor).opacity(0.76),
-        in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+        Color(nsColor: .controlBackgroundColor).opacity(0.40),
+        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
       )
       .overlay {
-        RoundedRectangle(cornerRadius: 13, style: .continuous)
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
           .stroke(.primary.opacity(0.075), lineWidth: 0.6)
           .allowsHitTesting(false)
       }
@@ -77,19 +77,19 @@ struct MeterLine: View {
             .foregroundStyle(state == .unavailable ? Color.secondary : .orange)
         }
         Text(QuotaFormat.percent(value))
-          .font(.system(size: 19, weight: .semibold, design: .rounded))
+          .font(.system(size: 17, weight: .semibold))
           .monospacedDigit()
           .foregroundStyle(state != .current ? Color.secondary : low ? color : .primary)
       }
 
       if let value {
         GeometryReader { box in
-          Capsule().fill(color.opacity(0.14))
+          Capsule().fill(Color.primary.opacity(0.085))
             .overlay(alignment: .leading) {
               Capsule().fill(color)
                 .frame(width: value > 0 ? max(3, box.size.width * value / 100) : 0)
             }
-        }.frame(height: 6)
+        }.frame(height: 5)
       }
       if let reset = meter.resetsAt, state == .current {
         HStack(spacing: 6) {

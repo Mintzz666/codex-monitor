@@ -139,6 +139,12 @@ public struct QuotaMeter: Equatable, Identifiable, Sendable {
     self.cached = cached
   }
 
+  /// Inferred start of this allowance window, not an observed sample.
+  public var cycleStart: Date? {
+    guard let resetsAt, minutes > 0 else { return nil }
+    return resetsAt.addingTimeInterval(-Double(minutes) * 60)
+  }
+
   public var isWeekly: Bool { (8640...11520).contains(minutes) }
   public var slot: String { isWeekly ? "weekly" : "\(minutes)m" }
   public var id: String { provider.rawValue + "/" + slot }

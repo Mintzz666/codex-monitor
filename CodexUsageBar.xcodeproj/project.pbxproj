@@ -11,7 +11,6 @@
 		79A5BE7675F4424B1E29F5B2 /* TrendsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AB909DD5CF2A808DCB8AF1D /* TrendsPane.swift */; };
 		9E1B49F369F9FB2BCBEB0895 /* MonitorSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A63F612864A4AD49F46EBB3E /* MonitorSettings.swift */; };
 		8248FF4E9F580C48342610CC /* MeterLine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DFB6CEF8BAF77ABBFF08D13 /* MeterLine.swift */; };
-		E5C81819815223964C9CE84B /* BudgetPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F1E0D572D831473DEB30674 /* BudgetPane.swift */; };
 		118A4F7CB169754091C560AE /* CodexUsageBarApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FCE3BE4C8AEFD6DBBEDDE34 /* CodexUsageBarApp.swift */; };
 		1D455EC2C019C40DACA5FD1A /* CodexAppServerClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B766DA68E8BCCD5AEB83F11 /* CodexAppServerClient.swift */; };
 		272F2E3A48F89C9FEA53F25E /* libCodexUsageCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B62E6AACDE388B3D9F68AC13 /* libCodexUsageCore.a */; };
@@ -108,7 +107,6 @@
 		3AB909DD5CF2A808DCB8AF1D /* TrendsPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrendsPane.swift; sourceTree = "<group>"; };
 		A63F612864A4AD49F46EBB3E /* MonitorSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitorSettings.swift; sourceTree = "<group>"; };
 		1DFB6CEF8BAF77ABBFF08D13 /* MeterLine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeterLine.swift; sourceTree = "<group>"; };
-		9F1E0D572D831473DEB30674 /* BudgetPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BudgetPane.swift; sourceTree = "<group>"; };
 		7FCE3BE4C8AEFD6DBBEDDE34 /* CodexUsageBarApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexUsageBarApp.swift; sourceTree = "<group>"; };
 		966E4F72C09CBA6C5B7D1914 /* UsageMenuView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageMenuView.swift; sourceTree = "<group>"; };
 		9F7F79DBC97C363AAAB5DFB9 /* AppLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLanguage.swift; sourceTree = "<group>"; };
@@ -262,7 +260,6 @@
 				3AB909DD5CF2A808DCB8AF1D /* TrendsPane.swift */,
 				A63F612864A4AD49F46EBB3E /* MonitorSettings.swift */,
 				1DFB6CEF8BAF77ABBFF08D13 /* MeterLine.swift */,
-				9F1E0D572D831473DEB30674 /* BudgetPane.swift */,
 				966E4F72C09CBA6C5B7D1914 /* UsageMenuView.swift */,
 			);
 			path = UI;
@@ -487,7 +484,6 @@
 				79A5BE7675F4424B1E29F5B2 /* TrendsPane.swift in Sources */,
 				9E1B49F369F9FB2BCBEB0895 /* MonitorSettings.swift in Sources */,
 				8248FF4E9F580C48342610CC /* MeterLine.swift in Sources */,
-				E5C81819815223964C9CE84B /* BudgetPane.swift in Sources */,
 				AF97574E9DF7F760F1AF0DBF /* UsageMenuView.swift in Sources */,
 				478AE62507861F4B424B3782 /* UsageViewModel.swift in Sources */,
 				27E4F726D7306349E865BF82 /* ProviderPolicy.swift in Sources */,
@@ -591,7 +587,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 74;
+				CURRENT_PROJECT_VERSION = 80;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_LANGUAGE = zh_CN;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -612,7 +608,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 1.8.2;
+				MARKETING_VERSION = 1.8.3;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -792,7 +788,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 74;
+				CURRENT_PROJECT_VERSION = 80;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_LANGUAGE = zh_CN;
@@ -808,7 +804,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 1.8.2;
+				MARKETING_VERSION = 1.8.3;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
