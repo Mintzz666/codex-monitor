@@ -16,7 +16,7 @@
 
 ---
 
-## 主分支更新（构建 73）
+## [1.8.2](docs/release-notes/v1.8.2.md) 更新
 
 在「设置 → ChatGPT 外观增强」开启静态壁纸。可以使用内置的梵高《杏花》或选择本地图片，独立调节透明度和模糊。100% 透明时图片完全隐藏。壁纸默认关闭，仅作用于对话区。设置和自选图片副本保存在本机的 `~/Library/Application Support/Codex Monitor/Wallpaper/`。
 
