@@ -54,3 +54,10 @@ OpenAI, Apple or the upstream maintainers.
 
 相关名称归各自权利人所有。本项目与 OpenAI、Apple 或上游维护者不存在
 隶属或背书关系。
+
+## Wallpaper artwork
+
+Vincent van Gogh, Almond Blossom (1890), Van Gogh Museum, Amsterdam.
+Public-domain reproduction via Google Art Project and Wikimedia Commons.
+Resized to 2400 px for local display.
+https://commons.wikimedia.org/wiki/File:Vincent_van_Gogh_-_Almond_blossom_-_Google_Art_Project.jpg

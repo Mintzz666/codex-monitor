@@ -265,7 +265,7 @@ class AppServerClient extends require('node:events').EventEmitter {
   }
 }
 
-const UI_VERSIONS = Object.freeze({ badge: 54, projectColors: 5, threadTokens: 15 });
+const UI_VERSIONS = Object.freeze({ badge: 54, projectColors: 5, threadTokens: 16 });
 
 function installUsageBadge(presentQuota, VERSION) {
   const KEY = '__codexUsageBadge';
@@ -1013,7 +1013,7 @@ function installProjectColors() {
   refresh();
 }
 function installThreadTokens() {
-  const VERSION = 15;
+  const VERSION = 16;
   const KEY = '__codexThreadTokens';
   const ROW = '[data-app-action-sidebar-thread-row]';
   const TITLE = '[data-thread-title]';
@@ -1101,8 +1101,18 @@ function installThreadTokens() {
     const key = row.getAttribute('data-app-action-sidebar-thread-id') ?? '';
     const host = row.getAttribute('data-app-action-sidebar-thread-host-id');
     const kind = row.getAttribute('data-app-action-sidebar-thread-kind');
-    const match = /^local:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.exec(key);
-    return { key, id: match && host === 'local' && kind === 'local' ? match[1] : null };
+    if (host !== 'local' || kind !== 'local') return { key, id: null };
+    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+    const parts = key.split(':');
+    if (parts[0] !== 'local') return { key, id: null };
+    if (parts.length === 2 && uuid.test(parts[1])) return { key, id: parts[1] };
+    // New chats can retain a temporary UI key after the real thread is persisted.
+    // Use only this row's canonical ID, never the draft UUID or a title match.
+    if (parts.length === 3 && parts[1] === 'client-new-thread' && uuid.test(parts[2])) {
+      const canonical = row.getAttribute('data-sidebar-archive-thread-id');
+      if (canonical && uuid.test(canonical)) return { key, id: canonical };
+    }
+    return { key, id: null };
   }
   function projectContext(row) {
     const container = row.closest(PROJECT_CONTAINER);
@@ -1333,7 +1343,7 @@ function installThreadTokens() {
   });
   observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
     characterData: true,
-    attributeFilter: ['data-app-action-sidebar-thread-row', 'data-app-action-sidebar-thread-id', 'data-app-action-sidebar-thread-host-id', 'data-app-action-sidebar-thread-kind',
+    attributeFilter: ['data-sidebar-archive-thread-id', 'data-app-action-sidebar-thread-row', 'data-app-action-sidebar-thread-id', 'data-app-action-sidebar-thread-host-id', 'data-app-action-sidebar-thread-kind',
       'data-app-action-sidebar-project-id', 'data-sidebar-project-kind', 'data-sidebar-project-container-id'] });
   function repaint() { for (const [row, badge] of badges) render(row, badge); }
   function scheduleFreshness(repaintValue = false) {
@@ -1461,6 +1471,86 @@ class CdpSession {
   rejectPending(){for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new Error('CDP disconnected'));}this.pending.clear();}
   close(){this.rejectPending();this.socket?.close();this.socket=null;}
 }
+// Keep wallpaper independent of the quota adapter, project markers and token polling.
+function paintWallpaper(key, jpeg, transparency, blur) {
+  const id = 'codex-monitor-wallpaper';
+  let sheet = document.getElementById(id);
+  if (!key) { sheet?.remove(); return true; }
+  if (sheet?.dataset.image !== key) {
+    if (!jpeg) return false;
+    const next = document.createElement('style');
+    next.id = id;
+    next.dataset.image = key;
+    // The containing frame is already isolated. Never retheme panels, editors or messages.
+    next.textContent = `
+      [data-app-shell-main-pane]:has([data-includes-composer="true"])::before {
+        content:""; position:absolute; pointer-events:none; z-index:-1;
+        background: center / cover no-repeat url("data:image/jpeg;base64,${jpeg}");
+      }`;
+    if (sheet) sheet.replaceWith(next); else document.head.append(next);
+    sheet = next;
+  }
+  const style = sheet.sheet.cssRules[0].style;
+  style.opacity = String((100 - transparency) / 100);
+  style.filter = blur ? 'blur(' + blur + 'px)' : 'none';
+  style.inset = (-2 * blur) + 'px';
+  return true;
+}
+
+function wallpaperSettings(folder, preset) {
+  const fs = require('node:fs'), path = require('node:path');
+  try {
+    const settings = path.join(folder, 'settings.json');
+    if (!fs.existsSync(settings) || fs.lstatSync(settings).size > 4096) return null;
+    const s = JSON.parse(fs.readFileSync(settings, 'utf8'));
+    if (s.enabled !== true) return null;
+    const file = s.custom === true ? path.join(folder, 'custom.jpg') : preset;
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 16 * 1024 * 1024 || stat.size < 4) return null;
+    const clamp = (v, max, fallback) => Number.isFinite(v) ? Math.max(0, Math.min(v, max)) : fallback;
+    return { file, key: [s.custom === true,stat.ino,stat.mtimeMs,stat.size].join('-'),
+      transparency: clamp(s.transparency,100,84), blur: clamp(s.blur,24,2) };
+  } catch { return null; }
+}
+
+function watchWallpaper(injector) {
+  if (process.platform !== 'darwin') return () => {};
+  const fs = require('node:fs'), path = require('node:path');
+  const folder = path.join(require('node:os').homedir(), 'Library/Application Support/Codex Monitor/Wallpaper');
+  const preset = '/Applications/Codex Monitor.app/Contents/Resources/AlmondBlossom.jpg';
+  let watcher, timer, busy = false, queued = false;
+  async function refresh() {
+    if (busy) { queued = true; return; }
+    busy = true;
+    try {
+      if (!watcher && fs.existsSync(folder)) {
+        watcher = fs.watch(folder, {persistent:false}, () => {
+          clearTimeout(timer); timer = setTimeout(refresh, 65);
+        });
+        watcher.on('error', () => { watcher?.close(); watcher = null; });
+      }
+      const config = wallpaperSettings(folder,preset);
+      const state = JSON.stringify(config);
+      let image;
+      await Promise.allSettled([...injector.sessions.values()].map(async session => {
+        if (session.wallpaperState === state) return;
+        const args = [config?.key, null, config?.transparency, config?.blur];
+        const apply = () => session.evaluate('(' + paintWallpaper.toString() + ')(...' + JSON.stringify(args) + ')');
+        let result = await apply();
+        if (config && result?.result?.value === false) {
+          image ??= fs.readFileSync(config.file);
+          if (image[0] !== 255 || image[1] !== 216) return;
+          args[1] = image.toString('base64');
+          result = await apply();
+        }
+        if (result?.result?.value === true) session.wallpaperState = state;
+      }));
+    } catch { /* A missing image or folder must never interrupt existing helpers. */ }
+    finally { busy = false; if (queued) { queued = false; void refresh(); } }
+  }
+  return refresh;
+}
+
 class RendererInjector {
   constructor({port}){this.port=port;this.sessions=new Map();this.currentValue=null;this.scanning=false;this.stopped=false;}
   async scan(){
@@ -1483,6 +1573,7 @@ class RendererInjector {
           if (!ready?.result?.value) {
             await session.evaluate(buildBootstrapScript());
             session.threadTokenKey = null;
+            session.wallpaperState = undefined;
           }
           if(this.stopped){session.close();return;}
           this.sessions.set(t.id,session);
@@ -1755,8 +1846,10 @@ async function main() {
       await injector.update(buildQuotaModel(null));
     } finally { pending = false; }
   }
+  const refreshWallpaper = watchWallpaper(injector);
   const tick = async () => {
     await scan();
+    void refreshWallpaper();
     // Quota requests can wait on the network; pending prevents overlap without delaying local reads.
     readUsage().catch(error => { if (!stopped) log(`额度刷新暂不可用：${error.message}`); });
     await refreshThreadTokens(injector, tokenReader);
@@ -1788,5 +1881,5 @@ async function main() {
   }
   await guardedTick();
 }
-module.exports = { UI_VERSIONS, installUsageBadge, installProjectColors, installThreadTokens, ThreadTokenReader, refreshThreadTokens, buildBootstrapScript, presentQuota, formatRateLimits, mergeRateLimitsResponse, isMainWindow, resolveCodexBin, AppServerClient, main };
+module.exports = { paintWallpaper, wallpaperSettings, UI_VERSIONS, installUsageBadge, installProjectColors, installThreadTokens, ThreadTokenReader, refreshThreadTokens, buildBootstrapScript, presentQuota, formatRateLimits, mergeRateLimitsResponse, isMainWindow, resolveCodexBin, AppServerClient, main };
 if (require.main === module) main().catch(error => { log(`agent 启动失败：${error.message}`); process.exitCode = 1; });

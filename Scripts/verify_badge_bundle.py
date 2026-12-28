@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = ROOT / "Resources" / "CodexUsageBadge"
 MANIFEST = BUNDLE / "manifest.json"
-PINNED_SHA256 = "a49c9d081167952bb0ae6acbb6b97871a7c864ec37337dcc2f1450bb288cf2cf"
+PINNED_SHA256 = "0bb036d9d4cacb5055987275ebffc443aa19eb1682fdcd9864f44bd0c1467ade"
 
 
 def sha256(path: Path) -> str:

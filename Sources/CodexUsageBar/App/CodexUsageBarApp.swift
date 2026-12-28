@@ -12,16 +12,18 @@ struct CodexUsageBarApp: App {
 
   var body: some Scene {
     Settings {
-      BadgeIntegrationSettingsView(model: appDelegate.badgeIntegrationModel)
+      BadgeIntegrationSettingsView(
+        model: appDelegate.badgeIntegrationModel, wallpaper: appDelegate.wallpaperSettingsModel)
     }
     Window(
       AppLanguage.resolve(storedLanguage) == .simplifiedChinese
         ? "ChatGPT 外观增强" : "ChatGPT Appearance",
       id: "badge-integration"
     ) {
-      BadgeIntegrationSettingsView(model: appDelegate.badgeIntegrationModel)
+      BadgeIntegrationSettingsView(
+        model: appDelegate.badgeIntegrationModel, wallpaper: appDelegate.wallpaperSettingsModel)
     }
-    .defaultSize(width: 520, height: 430)
+    .defaultSize(width: 520, height: 470)
     .windowResizability(.contentSize)
   }
 }
@@ -38,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       languageDefaults: UserDefaults(suiteName: "com.example.offline-preview")!, fixture: true)
   }()
   let badgeIntegrationModel = BadgeIntegrationViewModel()
+  let wallpaperSettingsModel = WallpaperSettingsModel()
   private var statusBarController: StatusBarController?
   private var wakeObserver: AnyCancellable?
   private var networkMonitor: NWPathMonitor?

@@ -1,5 +1,5 @@
 function installThreadTokens() {
-  const VERSION = 15;
+  const VERSION = 16;
   const KEY = '__codexThreadTokens';
   const ROW = '[data-app-action-sidebar-thread-row]';
   const TITLE = '[data-thread-title]';
@@ -87,8 +87,18 @@ function installThreadTokens() {
     const key = row.getAttribute('data-app-action-sidebar-thread-id') ?? '';
     const host = row.getAttribute('data-app-action-sidebar-thread-host-id');
     const kind = row.getAttribute('data-app-action-sidebar-thread-kind');
-    const match = /^local:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.exec(key);
-    return { key, id: match && host === 'local' && kind === 'local' ? match[1] : null };
+    if (host !== 'local' || kind !== 'local') return { key, id: null };
+    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+    const parts = key.split(':');
+    if (parts[0] !== 'local') return { key, id: null };
+    if (parts.length === 2 && uuid.test(parts[1])) return { key, id: parts[1] };
+    // New chats can retain a temporary UI key after the real thread is persisted.
+    // Use only this row's canonical ID, never the draft UUID or a title match.
+    if (parts.length === 3 && parts[1] === 'client-new-thread' && uuid.test(parts[2])) {
+      const canonical = row.getAttribute('data-sidebar-archive-thread-id');
+      if (canonical && uuid.test(canonical)) return { key, id: canonical };
+    }
+    return { key, id: null };
   }
   function projectContext(row) {
     const container = row.closest(PROJECT_CONTAINER);
@@ -319,7 +329,7 @@ function installThreadTokens() {
   });
   observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
     characterData: true,
-    attributeFilter: ['data-app-action-sidebar-thread-row', 'data-app-action-sidebar-thread-id', 'data-app-action-sidebar-thread-host-id', 'data-app-action-sidebar-thread-kind',
+    attributeFilter: ['data-sidebar-archive-thread-id', 'data-app-action-sidebar-thread-row', 'data-app-action-sidebar-thread-id', 'data-app-action-sidebar-thread-host-id', 'data-app-action-sidebar-thread-kind',
       'data-app-action-sidebar-project-id', 'data-sidebar-project-kind', 'data-sidebar-project-container-id'] });
   function repaint() { for (const [row, badge] of badges) render(row, badge); }
   function scheduleFreshness(repaintValue = false) {

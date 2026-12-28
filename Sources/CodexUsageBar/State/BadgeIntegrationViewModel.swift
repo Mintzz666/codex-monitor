@@ -1,6 +1,8 @@
 import CodexUsageShared
 import Foundation
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct BadgeMonitorHealth: Decodable {
   let installed: Bool
@@ -198,25 +200,182 @@ private struct CommandOutput: Sendable {
   let error: String?
 }
 
+@MainActor
+final class WallpaperSettingsModel: ObservableObject {
+  struct Settings: Codable, Equatable {
+    var enabled = false
+    var transparency = 84
+    var blur = 2
+    var custom = false
+  }
+
+  enum Issue {
+    case readSettings, saveSettings, importImage, missingPreset, missingCustomImage
+  }
+
+  @Published private(set) var settings = Settings()
+  @Published private(set) var issue: Issue?
+  @Published private(set) var isImporting = false
+
+  private let directory = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Codex Monitor/Wallpaper", isDirectory: true)
+  private var settingsURL: URL { directory.appendingPathComponent("settings.json") }
+  private var customURL: URL { directory.appendingPathComponent("custom.jpg") }
+  private var presetAvailable: Bool {
+    Bundle.main.url(forResource: "AlmondBlossom", withExtension: "jpg") != nil
+  }
+
+  func reload() {
+    do {
+      var saved = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: settingsURL))
+      saved.transparency = min(max(saved.transparency, 0), 100)
+      saved.blur = min(max(saved.blur, 0), 24)
+      settings = saved
+      issue = nil
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      settings = Settings()
+      issue = nil
+    } catch {
+      issue = .readSettings
+    }
+  }
+
+  func setEnabled(_ enabled: Bool) {
+    if enabled {
+      if settings.custom {
+        guard FileManager.default.isReadableFile(atPath: customURL.path) else {
+          issue = .missingCustomImage
+          return
+        }
+      } else if !presetAvailable {
+        issue = .missingPreset
+        return
+      }
+    }
+    var updated = settings
+    updated.enabled = enabled
+    save(updated)
+  }
+
+  func setTransparency(_ transparency: Int) {
+    var updated = settings
+    updated.transparency = min(max(transparency, 0), 100)
+    save(updated)
+  }
+
+  func setBlur(_ blur: Int) {
+    var updated = settings
+    updated.blur = min(max(blur, 0), 24)
+    save(updated)
+  }
+
+  func restorePreset() {
+    guard presetAvailable else {
+      issue = .missingPreset
+      return
+    }
+    var updated = settings
+    updated.custom = false
+    save(updated)
+  }
+
+  func selectImage(_ result: Result<URL, Error>) {
+    guard !isImporting else { return }
+    guard case .success(let url) = result else {
+      issue = .importImage
+      return
+    }
+    isImporting = true
+    issue = nil
+    Task {
+      defer { isImporting = false }
+      let jpeg = await Task.detached(priority: .userInitiated) {
+        Self.makeJPEG(from: url)
+      }.value
+      guard let jpeg else {
+        issue = .importImage
+        return
+      }
+      do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try jpeg.write(to: customURL, options: .atomic)
+      } catch {
+        issue = .saveSettings
+        return
+      }
+      var updated = settings
+      updated.custom = true
+      save(updated)
+    }
+  }
+
+  private func save(_ updated: Settings) {
+    guard updated != settings else { return }
+    do {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      try JSONEncoder().encode(updated).write(to: settingsURL, options: .atomic)
+      settings = updated
+      issue = nil
+    } catch {
+      issue = .saveSettings
+    }
+  }
+
+  private nonisolated static func makeJPEG(from url: URL) -> Data? {
+    let accessed = url.startAccessingSecurityScopedResource()
+    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+    let thumbnailOptions: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: 2400,
+    ]
+    guard
+      let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
+    else { return nil }
+
+    let data = NSMutableData()
+    let jpegOptions: [CFString: Any] = [
+      kCGImageDestinationLossyCompressionQuality: 0.9,
+      kCGImageDestinationBackgroundColor: CGColor(gray: 1, alpha: 1),
+    ]
+    guard
+      let destination = CGImageDestinationCreateWithData(
+        data, UTType.jpeg.identifier as CFString, 1, nil)
+    else { return nil }
+    CGImageDestinationAddImage(destination, image, jpegOptions as CFDictionary)
+    return CGImageDestinationFinalize(destination) ? data as Data : nil
+  }
+}
+
 struct BadgeIntegrationSettingsView: View {
   @ObservedObject var model: BadgeIntegrationViewModel
+  @ObservedObject var wallpaper: WallpaperSettingsModel
   @AppStorage("monitor-clock") private var clock: MonitorClock = .singapore
   @AppStorage(AppLanguage.storageKey)
   private var storedLanguage = AppLanguage.systemDefault.rawValue
 
-  private var isChinese: Bool {
-    AppLanguage.resolve(storedLanguage) == .simplifiedChinese
-  }
+  private var language: AppLanguage { AppLanguage.resolve(storedLanguage) }
+  private var isChinese: Bool { language == .simplifiedChinese }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    ScrollView {
+      content.padding(22)
+    }
+    .frame(minWidth: 480, idealWidth: 520, maxWidth: 620,
+           minHeight: 400, idealHeight: 470, maxHeight: 550)
+    .task { model.refresh() }
+  }
+
+  private var content: some View {
+    VStack(alignment: .leading, spacing: 12) {
       VStack(alignment: .leading, spacing: 4) {
         Text(isChinese ? "ChatGPT 外观增强" : "ChatGPT Appearance")
           .font(.title2.weight(.semibold))
         Text(
           isChinese
-            ? "Codex Monitor 与定制版 Codex Usage Badge 的连接状态。"
-            : "Connection status for Codex Monitor and the customized Codex Usage Badge."
+            ? "管理 ChatGPT 壁纸并检查外观增强连接。"
+            : "Manage the ChatGPT wallpaper and check the appearance add-on connection."
         )
         .font(.subheadline)
         .foregroundStyle(.secondary)
@@ -224,6 +383,37 @@ struct BadgeIntegrationSettingsView: View {
 
       Divider()
 
+      WallpaperSettingsSection(model: wallpaper, language: language)
+
+      Divider()
+
+      integrationStatus
+
+      if let connectionHint {
+        Text(connectionHint)
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      operationStatus
+
+      HStack {
+        Spacer()
+        Button(isChinese ? "立即检查" : "Check now") {
+          model.refresh(force: true)
+        }
+        .disabled(model.isWorking)
+        Button(isChinese ? "安装 / 更新 / 修复" : "Install / Update / Repair") {
+          model.installOrRepair()
+        }
+        .disabled(model.isWorking)
+      }
+    }
+  }
+
+  private var integrationStatus: some View {
+    VStack(alignment: .leading, spacing: 8) {
       statusRow(
         isChinese ? "Codex Monitor" : "Codex Monitor",
         value: monitorValue,
@@ -255,30 +445,7 @@ struct BadgeIntegrationSettingsView: View {
         good: model.report?.cdpReachable == true && (model.report?.injectedWindowCount ?? 0) > 0
       )
 
-      if let connectionHint {
-        Text(connectionHint)
-          .font(.callout)
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-
-      operationStatus
-
-      HStack {
-        Spacer()
-        Button(isChinese ? "立即检查" : "Check now") {
-          model.refresh(force: true)
-        }
-        .disabled(model.isWorking)
-        Button(isChinese ? "安装 / 更新 / 修复" : "Install / Update / Repair") {
-          model.installOrRepair()
-        }
-        .disabled(model.isWorking)
-      }
     }
-    .padding(22)
-    .frame(minWidth: 480, idealWidth: 520, minHeight: 310)
-    .task { model.refresh() }
   }
 
   private var operationStatus: some View {

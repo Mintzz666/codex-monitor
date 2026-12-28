@@ -1,6 +1,7 @@
 import CodexUsageCore
 import CodexUsageShared
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension UsageMenuView {
   @ViewBuilder
@@ -376,6 +377,113 @@ private struct WindowAppearanceSection: View {
   var body: some View {
     AppearanceIntegrationRow(model: model, language: $language) {
       openWindow(id: "badge-integration")
+    }
+  }
+}
+
+struct WallpaperSettingsSection: View {
+  @ObservedObject var model: WallpaperSettingsModel
+  let language: AppLanguage
+  @State private var choosingImage = false
+
+  var body: some View {
+    let transparencyTitle = language.choose("透明度", "Transparency")
+    let transparencyHint = language.choose("100% 为全透明", "100% is fully transparent")
+    VStack(alignment: .leading, spacing: 8) {
+      Toggle(
+        language.choose("静态壁纸", "Static wallpaper"),
+        isOn: Binding(get: { model.settings.enabled }, set: model.setEnabled)
+      )
+      .font(.headline)
+      .toggleStyle(.switch)
+      .controlSize(.small)
+      .accessibilityIdentifier("wallpaper-enabled")
+
+      HStack(spacing: 24) {
+        slider(
+          transparencyTitle, value: model.settings.transparency, suffix: "%", range: 0...100,
+          setValue: model.setTransparency
+        )
+        .help(transparencyHint)
+        .accessibilityHint(transparencyHint)
+        .accessibilityIdentifier("wallpaper-transparency")
+
+        slider(
+          language.choose("模糊", "Blur"), value: model.settings.blur, suffix: " px", range: 0...24,
+          setValue: model.setBlur
+        )
+        .accessibilityIdentifier("wallpaper-blur")
+      }
+
+      HStack(spacing: 8) {
+        Text(
+          model.settings.custom
+            ? language.choose("自选图片", "Custom image")
+            : language.choose("梵高《杏花》", "Van Gogh’s Almond Blossom")
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        Spacer(minLength: 0)
+        if model.isImporting {
+          ProgressView().controlSize(.mini)
+        }
+        Button(language.choose("选择图片…", "Choose Image…")) { choosingImage = true }
+          .disabled(model.isImporting)
+          .accessibilityIdentifier("wallpaper-import")
+        Button(language.choose("恢复《杏花》", "Restore Preset"), action: model.restorePreset)
+          .disabled(!model.settings.custom || model.isImporting)
+          .accessibilityIdentifier("wallpaper-restore")
+      }.controlSize(.small)
+
+      if let issue = model.issue {
+        Text(message(for: issue))
+          .font(.caption)
+          .foregroundStyle(.red)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .fileImporter(
+      isPresented: $choosingImage, allowedContentTypes: [.image], onCompletion: model.selectImage)
+    .onAppear { model.reload() }
+  }
+
+  private func slider(
+    _ title: String, value: Int, suffix: String, range: ClosedRange<Double>,
+    setValue: @escaping (Int) -> Void
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      HStack {
+        Text(title)
+        Spacer()
+        Text("\(value)\(suffix)").monospacedDigit()
+      }
+      .font(.caption)
+      Slider(
+        value: Binding(get: { Double(value) }, set: { setValue(Int($0.rounded())) }),
+        in: range,
+        step: 1
+      ) {
+        Text(title)
+      }
+      .labelsHidden()
+      .controlSize(.small)
+    }
+    .frame(maxWidth: .infinity)
+  }
+
+  private func message(for issue: WallpaperSettingsModel.Issue) -> String {
+    switch issue {
+    case .readSettings:
+      return language.choose("无法读取壁纸设置。", "Wallpaper settings could not be read.")
+    case .saveSettings:
+      return language.choose("无法保存壁纸设置或图片。", "Wallpaper settings or image could not be saved.")
+    case .importImage:
+      return language.choose("无法读取所选图片。", "The selected image could not be read.")
+    case .missingPreset:
+      return language.choose("应用中缺少《杏花》预设。", "The Almond Blossom preset is missing.")
+    case .missingCustomImage:
+      return language.choose("自选图片已缺失，请重新选择。", "The custom image is missing. Choose an image again.")
     }
   }
 }

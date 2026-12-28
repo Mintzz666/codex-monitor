@@ -86,6 +86,8 @@ if [[ "$ACTUAL_BADGE_SHA256" != "$PINNED_BADGE_SHA256" ]]; then
   exit 1
 fi
 
+cp "$ROOT/Resources/AlmondBlossom.jpg" "$APP_DIR/Contents/Resources/"
+
 # Optional local artwork is not part of the public source distribution.
 if [[ "${INCLUDE_LOCAL_MENU_ICON:-0}" == "1" && -f "$ROOT/Resources/OfficialCodexMenuTemplate.png" ]]; then
   cp "$ROOT/Resources/OfficialCodexMenuTemplate.png" "$APP_DIR/Contents/Resources/"

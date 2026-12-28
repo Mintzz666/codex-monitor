@@ -29,6 +29,12 @@ one place. No separate Badge installation is required.
 <p align="center"><img src="docs/images/usage-popover-en.png" width="372" alt="Codex Monitor English menu preview with example usage values" /></p>
 <p align="center"><sub>Preview with example usage values. The app supports English and Simplified Chinese.</sub></p>
 
+## On main (build 73)
+
+Open Settings → ChatGPT Appearance to enable a static chat wallpaper. Choose the bundled *Almond Blossom* by Vincent van Gogh or a local image. Adjust blur and transparency independently. At 100% transparency the image disappears. This feature is off by default. Settings and the imported image copy stay in `~/Library/Application Support/Codex Monitor/Wallpaper/`.
+
+When a new chat retains a temporary sidebar key, Monitor uses the same row’s persisted local thread ID to match token totals and project colors. Unlinked remote threads keep their dashed markers.
+
 ## Changes in 1.8.1
 
 The default menu bar shows Codex and Gemini weekly balances side by side.

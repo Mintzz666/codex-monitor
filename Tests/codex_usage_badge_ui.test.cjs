@@ -736,3 +736,46 @@ test('fractional quota stays distinct from empty, full, unavailable and the low 
   rateLimits.primary.usedPercent = 124;
   assert.equal(agent.formatRateLimits({ rateLimits }).digits, '—');
 });
+
+test('local draft rows resolve the persisted ID only, sharing color and level with Recent', () => {
+  const clock = fakeClock();
+  const runtime = createBadgeRuntime(270, clock);
+  const id = '00000000-0000-4000-8000-000000000001';
+  const draft = '00000000-0000-4000-8000-000000000002';
+  function add(key,host) {
+    const row = runtime.document.createElement('div');
+    row.setAttribute('data-app-action-sidebar-thread-row', '');
+    row.setAttribute('data-app-action-sidebar-thread-id', key);
+    row.setAttribute('data-app-action-sidebar-thread-host-id', host);
+    row.setAttribute('data-app-action-sidebar-thread-kind', 'local');
+    const title = runtime.document.createElement('span');
+    title.setAttribute('data-thread-title','');
+    row.append(title); runtime.rail.append(row);
+    return row;
+  }
+  const key = 'local:client-new-thread:' + draft;
+  const row = add(key,'local');
+  const remote = add(key,'remote');
+  remote.setAttribute('data-sidebar-archive-thread-id', id);
+  runtime.window.__codexProjectColors = {colorForProjectName: name => name === 'Example' ? 'green' : null};
+  vm.runInNewContext(`(${agent.installThreadTokens.toString()})()`, runtime);
+  const api = runtime.window.__codexThreadTokens;
+  assert.deepEqual(Array.from(api.requestedIds()), []);
+  row.setAttribute('data-sidebar-archive-thread-id','invalid'); api.refresh();
+  assert.deepEqual(Array.from(api.requestedIds()), []);
+  row.setAttribute('data-sidebar-archive-thread-id', id);
+  const recent = add('local:' + id,'local');
+  api.refresh();
+  assert.deepEqual(Array.from(api.requestedIds()), [id]);
+  api.update({ok:true, totals:{[id]:140},projectNames:{[id]:'Example'},checkedAt:clock.Date.now()});
+  const badge = r => r.querySelector('[data-codex-thread-tokens]');
+  for (const item of [row, recent]) {
+    assert.equal(badge(item).dataset.state,'ready');
+    assert.equal(badge(item).dataset.projectColor,'green');
+    assert.equal(badge(item).dataset.level,'1');
+  }
+  assert.equal(badge(remote).dataset.state,'unlinked');
+  row.removeAttribute('data-sidebar-archive-thread-id'); api.refresh();
+  assert.equal(badge(row).dataset.state,'unlinked');
+  api.destroy(); runtime.window.__codexUsageBadge.destroy();
+});
